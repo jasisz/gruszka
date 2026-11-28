@@ -605,6 +605,7 @@ fn main() {
             }));
         }
         let mut handles = Vec::new();
+        shared.active.store(workers as u32, Ordering::Relaxed);
         for wi in 0..workers {
             let (status, msgs, running, order, spill, take) = (&status, &msgs, &running, &order, &spill, &take);
             let (began, done, cancelled) = (&began, &done, &cancelled);
@@ -618,6 +619,9 @@ fn main() {
                         w.show_consts();
                     }
                     let mut batch: Vec<u32> = Vec::with_capacity(CHUNK);
+                    // counted in `shared.active` while it has work (sessions
+                    // size their tables by it)
+                    let mut busy = true;
                     loop {
                         // spilled declarations first (one at a time), then a new chunk
                         batch.clear();
@@ -625,6 +629,10 @@ fn main() {
                             batch.push(d);
                         } else {
                             let Some((start, end)) = take(wi) else {
+                                if busy {
+                                    busy = false;
+                                    shared.active.fetch_sub(1, Ordering::Relaxed);
+                                }
                                 // others may still spill: wait while any worker runs
                                 if running.iter().all(|r| r.load(Ordering::Relaxed) == u32::MAX) && spill.lock().unwrap().is_empty() {
                                     break;
@@ -633,6 +641,10 @@ fn main() {
                                 continue;
                             };
                             batch.extend_from_slice(&order[start..end]);
+                        }
+                        if !busy {
+                            busy = true;
+                            shared.active.fetch_add(1, Ordering::Relaxed);
                         }
                         let mut bi = 0;
                         while bi < batch.len() {

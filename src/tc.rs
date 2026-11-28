@@ -62,6 +62,9 @@ pub struct Shared {
     /// `match_shape`
     abbr: Vec<std::sync::atomic::AtomicU8>,
     shape: Vec<std::sync::atomic::AtomicU8>,
+    /// workers checking a declaration now (not idle waiting for work):
+    /// sessions size their direct-mapped tables by it (`dm_shift`)
+    pub active: AtomicU32,
 }
 
 /// Night 11-27: `Shared::checked` by term id, a table that holds only the
@@ -208,6 +211,7 @@ impl Shared {
             explicit: zeroed::<AtomicU64, u64>(consts),
             abbr: zeroed::<std::sync::atomic::AtomicU8, u8>(consts),
             shape: zeroed::<std::sync::atomic::AtomicU8, u8>(consts),
+            active: AtomicU32::new(1),
         }
     }
 }
@@ -1261,6 +1265,8 @@ pub struct Worker {
     canon_memo: CMap<(u32, u32, u32), V, 24>,
     /// direct-mapped canonical-application memo: (term, env, ls, generation, value)
     cdm: Vec<[u32; 5]>,
+    /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
+    dmm: DmMasks,
     /// Inference front: (term, environment, levels, generation, type, the
     /// checked stamp of icache_hit) by the exact triple, probed before the
     /// used-entries key of `infer_u` (nitrolean's inference slots; on Mathlib
@@ -1590,13 +1596,13 @@ impl Worker {
             eloc: Slab::new(slab_cap(ENVS_CAP)),
             eslots: Slab::new(slab_cap(SLOTS_CAP)),
             ftab: frames::FrameTab::default(),
-            pdm: vec![[0; 5]; dm_bits(0) + 1],
+            pdm: vec![[0; 5]; (dm_bits(0) + 1) << DM_MAX],
             pbuf: Vec::new(),
             fv_ty: Vec::new(),
             argstack: Vec::new(),
             fv_busy: Vec::new(),
             lam_var: Default::default(),
-            lam_dm: vec![[0; 6]; LAM_DM_MASK + 1],
+            lam_dm: vec![[0; 6]; (LAM_DM_MASK + 1) << DM_MAX],
             shared,
             lvl_flush: capped(std::env::var("SK_LVL_FLUSH").ok().and_then(|s| s.parse().ok()).unwrap_or(1 << 22)),
             eqp: Default::default(),
@@ -1608,7 +1614,7 @@ impl Worker {
             infer_u: Default::default(),
             uenv_map: Default::default(),
             unfold_memo: Default::default(),
-            udm: vec![[0; 5]; dm_bits(1) + 1],
+            udm: vec![[0; 5]; (dm_bits(1) + 1) << DM_MAX],
             eq_cache: Default::default(),
             uses0_memo: Default::default(),
             uses_main: Default::default(),
@@ -1658,9 +1664,10 @@ impl Worker {
 
             shash_memo: Default::default(),
             canon_memo: Default::default(),
-            cdm: vec![[0; 5]; 1usize << CDM_BITS],
-            ifr: vec![[0; 6]; 1usize << IFR_BITS],
-            tdm: vec![[0; 8]; dm_bits(2) + 1],
+            cdm: vec![[0; 5]; 1usize << (CDM_BITS as i32 + DM_MAX)],
+            dmm: DmMasks::for_shift(dm_shift(shared.active.load(Ordering::Relaxed))),
+            ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
+            tdm: vec![[0; 8]; (dm_bits(2) + 1) << DM_MAX],
             p1_active: false,
             p1_left: 0,
             p1_nest: 0,
@@ -1668,8 +1675,8 @@ impl Worker {
             p2_unfolds0: 0,
             nm: names::Names::default(),
             cll_memo: Default::default(),
-            cll_dm: vec![[0; 4]; CLL_MASK + 1],
-            lsub_dm: vec![[0; 4]; LSUB_MASK + 1],
+            cll_dm: vec![[0; 4]; (CLL_MASK + 1) << DM_MAX],
+            lsub_dm: vec![[0; 4]; (LSUB_MASK + 1) << DM_MAX],
             lvl_epoch: 1,
             cases: Default::default(),
             tnp_dm: vec![std::cell::Cell::new([0; 3]); TNP_MASK + 1],
@@ -2116,6 +2123,10 @@ impl Worker {
         self.count_values();
         self.clear_sess_tables();
         self.reg_forget();
+        // the tables sized for the workers checking now (fewer on the tail:
+        // each gets more of the shared L2). Every entry keeps its whole key
+        // and stamp, so a slot mask changes hits, never an answer.
+        self.dmm = DmMasks::for_shift(dm_shift(self.shared.active.load(Ordering::Relaxed)));
         self.cgen_bump();
         self.stats.sess_resets += 1;
         self.lam_any = false;
@@ -2669,7 +2680,7 @@ impl Worker {
         // epoch like `cll_dm` (level ids and substitution ids are reset
         // together by `flush_levels`); the result is a function of (l, ls)
         // within an epoch, so a lost slot is only a probe of the map
-        let i = (hmix(l as u64, ls as u64) >> 20) as usize & LSUB_MASK;
+        let i = (hmix(l as u64, ls as u64) >> 20) as usize & self.dmm.lsub;
         cn!(960);
         let e = self.lsub_dm[i];
         if e[0] == l && e[1] == ls && e[2] == self.lvl_epoch {
@@ -3056,7 +3067,7 @@ impl Worker {
             cn!(1018);
             return env;
         }
-        let h = (hmix(env as u64, u) >> 20) as usize & PDM_MASK;
+        let h = (hmix(env as u64, u) >> 20) as usize & self.dmm.pdm;
         cn!(P_PDM);
         let sl = self.pdm[h];
         if sl[0] == env && sl[1] == u as u32 && sl[2] == (u >> 32) as u32 && sl[3] == self.cgen {
@@ -3204,7 +3215,7 @@ impl Worker {
         // milestone 19: a direct-mapped table stamped with the level epoch
         // (the pool and substitution ids it names are reset together)
         let off = self.tb(t);
-        let i = (hmix(off as u64, ls as u64) >> 20) as usize & CLL_MASK;
+        let i = (hmix(off as u64, ls as u64) >> 20) as usize & self.dmm.cll;
         let e = self.cll_dm[i];
         if e[0] == off && e[1] == ls && e[2] == self.lvl_epoch {
             return e[3];
@@ -3709,7 +3720,7 @@ impl Worker {
             // the canonical-application memo probed inline (see canon_app)
             let e2 = if n.rng == 0 { EMPTY } else { env };
             let h = hmix(hmix(t as u64, e2 as u64), ls as u64);
-            let i = (h >> 20) as usize & ((1 << CDM_BITS) - 1);
+            let i = (h >> 20) as usize & self.dmm.cdm;
             let e = self.cdm[i];
             if e[0] == t && e[1] == e2 && e[2] == ls && e[3] == self.cgen {
                 return Ok(e[4]);
@@ -3787,7 +3798,7 @@ impl Worker {
             cdm_slot
         } else {
             let h = hmix(hmix(t as u64, env as u64), ls as u64);
-            let i = (h >> 20) as usize & ((1 << CDM_BITS) - 1);
+            let i = (h >> 20) as usize & self.dmm.cdm;
             cn!(P_CDM);
             let e = self.cdm[i];
             if e[0] == t && e[1] == env && e[2] == ls && e[3] == self.cgen {
@@ -4168,7 +4179,7 @@ impl Worker {
     /// n² (beta-ladder). release-da infers the body at `a` too and asserts
     /// the types equal.
     fn lam_type_at(&mut self, term: u32, env: u32, ls: u32, a: V) -> R<Option<V>> {
-        let i = (hmix(hmix(term as u64, env as u64), ls as u64) >> 20) as usize & LAM_DM_MASK;
+        let i = (hmix(hmix(term as u64, env as u64), ls as u64) >> 20) as usize & self.dmm.lam;
         let x = self.lam_dm[i];
         if x[0] != term || x[1] != env || x[2] != ls || x[3] != self.cgen {
             return Ok(None);
@@ -4236,7 +4247,7 @@ impl Worker {
                 }
             }
         }
-        let i = (hmix(hmix(lam as u64, ek as u64), ls as u64) >> 20) as usize & LAM_DM_MASK;
+        let i = (hmix(hmix(lam as u64, ek as u64), ls as u64) >> 20) as usize & self.dmm.lam;
         self.lam_dm[i] = [lam, ek, ls, self.cgen, r, y];
         self.lam_any = true;
     }
@@ -6212,7 +6223,7 @@ impl Worker {
         // itself: one table, one probe on a hit, one insert on a miss.
         // Closed terms and wider environments keep `infer_cache`.
         if env != EMPTY {
-            let fi = (hmix(hmix(t as u64, env as u64), ls as u64) >> 20) as usize & ((1 << IFR_BITS) - 1);
+            let fi = (hmix(hmix(t as u64, env as u64), ls as u64) >> 20) as usize & self.dmm.ifr;
             let f = self.ifr[fi];
             if f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && (!check || f[5] == self.cur_lp) {
                 if STATS { self.stats.infer_hits += 1; }
@@ -6623,7 +6634,7 @@ impl Worker {
         // milestone 12: the id depends on (mask, environment) only; a lossy
         // direct-mapped memo of it, stamped by session generation
         let slot = if true {
-            let i = (hmix(u, env as u64) >> 20) as usize & UDM_MASK;
+            let i = (hmix(u, env as u64) >> 20) as usize & self.dmm.udm;
             cn!(P_UDM);
             let x = self.udm[i];
             if x[0] == u as u32 && x[1] == (u >> 32) as u32 && x[2] == env && x[3] == self.cgen {
@@ -7561,7 +7572,7 @@ impl Worker {
                 // milestone 29: a value against a term, walked once per pair
                 // (same_term's table; depth VT_MARK, never a real depth)
                 let h = hmix(hmix(hmix(((t as u64) << 32) | v as u64, e as u64), ls as u64), VT_MARK as u64);
-                let i = (h >> 20) as usize & TDM_MASK;
+                let i = (h >> 20) as usize & self.dmm.tdm;
                 let x = self.tdm[i];
                 if x[0] == t && x[1] == v && x[2] == e && x[4] == ls && x[6] & 0x7fff_ffff == VT_MARK && x[7] == self.cgen {
                     let r = x[6] >> 31 != 0;
@@ -7658,7 +7669,7 @@ impl Worker {
         // again); the hash map below only with SK_TDM=0 (knobs).
         if true {
             let h = hmix(hmix(hmix(((ta as u64) << 32) | tb as u64, ((ea as u64) << 32) | eb as u64), ((la as u64) << 32) | lb as u64), depth as u64);
-            let i = (h >> 20) as usize & TDM_MASK;
+            let i = (h >> 20) as usize & self.dmm.tdm;
             let e = self.tdm[i];
             if e[0] == ta && e[1] == tb && e[2] == ea && e[3] == eb && e[4] == la && e[5] == lb && e[6] & 0x7fff_ffff == depth && e[7] == self.cgen {
                 return e[6] >> 31 != 0;
@@ -10075,6 +10086,90 @@ impl Worker {
 }
 
 const PDM_MASK: usize = (1 << 14) - 1;
+/// Direct-mapped tables sized to the L2 a worker gets (11-28: on Mathlib at
+/// 8 workers tables at 1/2 and 1/4 of the base sizes took -5% wall, at 1
+/// worker the base and twice it were best): the base sizes shifted by
+/// `dm_shift` bits, from DM_MIN to DM_MAX. Tables hold room for DM_MAX.
+const DM_MAX: i32 = 1;
+const DM_MIN: i32 = -3;
+#[derive(Clone, Copy)]
+struct DmMasks { pdm: usize, udm: usize, tdm: usize, cdm: usize, ifr: usize, lam: usize, cll: usize, lsub: usize }
+impl DmMasks {
+    fn for_shift(s: i32) -> DmMasks {
+        let m = |slots: usize| -> usize { (if s >= 0 { slots << s } else { slots >> -s }).max(64) - 1 };
+        DmMasks {
+            pdm: m(PDM_MASK + 1), udm: m(UDM_MASK + 1), tdm: m(TDM_MASK + 1), cdm: m(1 << CDM_BITS),
+            ifr: m(1 << IFR_BITS), lam: m(LAM_DM_MASK + 1), cll: m(CLL_MASK + 1), lsub: m(LSUB_MASK + 1),
+        }
+    }
+}
+/// Bytes of the direct-mapped tables at shift 0.
+const DM_BASE_BYTES: u64 = ((PDM_MASK + 1) * 20 + (UDM_MASK + 1) * 20 + (TDM_MASK + 1) * 32 + (1 << CDM_BITS) * 20
+    + (1 << IFR_BITS) * 24 + (LAM_DM_MASK + 1) * 24 + (CLL_MASK + 1) * 16 + (LSUB_MASK + 1) * 16) as u64;
+/// The L2 cache of one cluster of performance cores, the cores sharing it,
+/// and the clusters (macOS: hw.perflevel0.*; Linux: cpu0's index2 in sysfs;
+/// else 1 MiB per core).
+fn l2_info() -> (u64, u64, u64) {
+    static INFO: std::sync::OnceLock<(u64, u64, u64)> = std::sync::OnceLock::new();
+    *INFO.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn sysctlbyname(name: *const u8, oldp: *mut u8, oldlenp: *mut usize, newp: *mut u8, newlen: usize) -> i32;
+            }
+            let get = |n: &str| -> Option<u64> {
+                let name = format!("{n}\0");
+                let mut v = 0u64;
+                let mut len = 8usize;
+                let r = unsafe { sysctlbyname(name.as_ptr(), &mut v as *mut u64 as *mut u8, &mut len, std::ptr::null_mut(), 0) };
+                (r == 0 && v > 0).then_some(if len == 4 { v & 0xffff_ffff } else { v })
+            };
+            if let (Some(l2), Some(per), Some(n)) = (get("hw.perflevel0.l2cachesize"), get("hw.perflevel0.cpusperl2"), get("hw.perflevel0.physicalcpu")) {
+                return (l2, per, (n / per).max(1));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let rd = |f: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu0/cache/index2/{f}")).ok();
+            let size = rd("size").and_then(|s| {
+                let s = s.trim();
+                let (n, k) = if let Some(x) = s.strip_suffix('K') { (x, 1u64 << 10) } else if let Some(x) = s.strip_suffix('M') { (x, 1 << 20) } else { (s, 1) };
+                n.parse::<u64>().ok().map(|v| v * k)
+            });
+            let per = rd("shared_cpu_list").map(|l| {
+                l.trim().split(',').map(|r| match r.split_once('-') {
+                    Some((a, b)) => b.parse::<u64>().unwrap_or(0) + 1 - a.parse::<u64>().unwrap_or(0),
+                    None => 1,
+                }).sum::<u64>()
+            });
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+            if let (Some(l2), Some(per)) = (size, per) {
+                let per = per.max(1);
+                return (l2, per, (n / per).max(1));
+            }
+        }
+        (1 << 20, 1, std::thread::available_parallelism().map_or(1, |n| n.get() as u64))
+    })
+}
+/// The shift for `active` workers: tables of about an eighth of the L2 one
+/// worker gets (its cluster's L2 over the active workers in it, spread
+/// evenly). SK_DM_SHIFT fixes it (measurements).
+fn dm_shift(active: u32) -> i32 {
+    static FORCE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    if let Some(s) = *FORCE.get_or_init(|| std::env::var("SK_DM_SHIFT").ok().and_then(|v| v.parse().ok())) {
+        return s.clamp(DM_MIN, DM_MAX);
+    }
+    let (l2, per, clusters) = l2_info();
+    let a = (active.max(1) as u64).div_ceil(clusters).clamp(1, per);
+    let target = (l2 / a / 8) as f64;
+    let s = ((target / DM_BASE_BYTES as f64).log2().round() as i32).clamp(DM_MIN, DM_MAX);
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+    if *TRACE.get_or_init(|| std::env::var_os("SK_DM_TRACE").is_some()) && LAST.swap(s, Ordering::Relaxed) != s {
+        eprintln!("dm: L2 {} KiB x{} cores x{} clusters, {active} active -> shift {s}", l2 >> 10, per, clusters);
+    }
+    s
+}
 /// milestone 22: slots of the canonical-application memo `cdm` (2^14 of 20
 /// bytes, 320 KiB per worker; it was 2^16 = 1.3 MiB, which at 4 workers
 /// crowded the shared L2: cycles -4..-5% for +0.2..+0.3% instructions), and
