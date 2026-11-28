@@ -17,6 +17,9 @@ pub struct FrameTab {
     /// (a rehash read `eloc` and `eslots`: two cache misses per entry).
     tab: Vec<(u32, u32)>,
     n: usize,
+    /// slots written since the table was last empty (see `mark`)
+    dirty: Vec<u32>,
+    dirty_over: bool,
     /// milestone 36: growths of `tab` (see `Spines::grows`)
     pub grows: u32,
 }
@@ -69,10 +72,44 @@ impl FrameTab {
         if self.tab.len() > max || (self.tab.len() > (1 << 16) && self.tab.len() > 16 * n) {
             let len = (n * 4).next_power_of_two().clamp(1 << 10, max);
             self.tab = vec![FREE; len];
-        } else if n > 0 {
-            self.tab.fill(FREE);
+            self.reset_dirty();
+        } else if n > 0 || !self.dirty.is_empty() {
+            self.empty_slots();
         }
     }
+    /// Session clear (L1D-miss map 11-28: filling whole tables at every
+    /// session's end was 9.5% of Mathlib's L1D misses at 8 workers): the
+    /// slots written since the table was last empty, while they are few;
+    /// past an eighth of the table, `dirty_over` and a full fill as before.
+    #[inline(always)]
+    fn mark(&mut self, i: usize) {
+        if !self.dirty_over {
+            if self.dirty.len() * 8 < self.tab.len() {
+                self.dirty.push(i as u32);
+            } else {
+                self.dirty_over = true;
+            }
+        }
+    }
+    fn reset_dirty(&mut self) {
+        self.dirty.clear();
+        self.dirty_over = false;
+    }
+    /// Empties every slot (a session's end), by the dirty list when it holds
+    /// them all.
+    fn empty_slots(&mut self) {
+        if self.dirty_over {
+            self.tab.fill(FREE);
+        } else {
+            for k in 0..self.dirty.len() {
+                let i = self.dirty[k] as usize;
+                self.tab[i] = FREE;
+            }
+        }
+        self.reset_dirty();
+        debug_assert!(self.tab.iter().all(|e| *e == FREE), "a slot written but not listed");
+    }
+
 
     /// The frame with content `c` (oldest entry first), or the slot where
     /// it goes. `run(e)` is environment e's content.
@@ -105,6 +142,7 @@ impl FrameTab {
             self.grows = self.grows.wrapping_add(1);
             let len = (self.tab.len() * 2).max(1 << 10);
             let old = std::mem::replace(&mut self.tab, vec![FREE; len]);
+            self.reset_dirty();
             self.n = 0;
             for (t, x) in old {
                 if x != u32::MAX {
@@ -116,6 +154,7 @@ impl FrameTab {
             return None;
         }
         self.tab[slot] = (tag_of(h), e);
+        self.mark(slot);
         self.n += 1;
         Some(slot)
     }
@@ -163,6 +202,7 @@ impl FrameTab {
             let home = Self::home(t, self.tab.len());
             if (k.wrapping_sub(home) & mask) >= (k.wrapping_sub(i) & mask) {
                 self.tab[i] = (t, x);
+                self.mark(i);
                 i = k;
             }
         }
@@ -171,6 +211,7 @@ impl FrameTab {
     pub fn rebuild_below(&mut self, em: u32, hash_of: impl Fn(u32) -> u64) {
         let old = std::mem::take(&mut self.tab);
         self.tab = vec![FREE; old.len().max(1 << 10)];
+        self.reset_dirty();
         self.n = 0;
         for (t, x) in old {
             if x != u32::MAX && x < em {
@@ -188,6 +229,7 @@ impl FrameTab {
             i = (i + 1) & mask;
         }
         self.tab[i] = (t, e);
+        self.mark(i);
         self.n += 1;
     }
 }

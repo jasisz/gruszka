@@ -31,6 +31,9 @@ pub struct Spines {
     tab: Vec<(u32, u32)>,
     n: usize,
     bits: u32,
+    /// slots written since the table was last empty (see `mark`)
+    dirty: Vec<u32>,
+    dirty_over: bool,
     /// milestone 36: growths of `tab` (a region's slots are undone only
     /// when it did not grow since the region opened)
     pub grows: u32,
@@ -125,10 +128,44 @@ impl Spines {
             let len = (n * 4).next_power_of_two().clamp(1 << 10, max);
             self.tab = vec![FREE; len];
             self.bits = len.trailing_zeros();
-        } else if n > 0 {
-            self.tab.fill(FREE);
+            self.reset_dirty();
+        } else if n > 0 || !self.dirty.is_empty() {
+            self.empty_slots();
         }
     }
+    /// Session clear (L1D-miss map 11-28: filling whole tables at every
+    /// session's end was 9.5% of Mathlib's L1D misses at 8 workers): the
+    /// slots written since the table was last empty, while they are few;
+    /// past an eighth of the table, `dirty_over` and a full fill as before.
+    #[inline(always)]
+    fn mark(&mut self, i: usize) {
+        if !self.dirty_over {
+            if self.dirty.len() * 8 < self.tab.len() {
+                self.dirty.push(i as u32);
+            } else {
+                self.dirty_over = true;
+            }
+        }
+    }
+    fn reset_dirty(&mut self) {
+        self.dirty.clear();
+        self.dirty_over = false;
+    }
+    /// Empties every slot (a session's end), by the dirty list when it holds
+    /// them all.
+    fn empty_slots(&mut self) {
+        if self.dirty_over {
+            self.tab.fill(FREE);
+        } else {
+            for k in 0..self.dirty.len() {
+                let i = self.dirty[k] as usize;
+                self.tab[i] = FREE;
+            }
+        }
+        self.reset_dirty();
+        debug_assert!(self.tab.iter().all(|e| *e == FREE), "a slot written but not listed");
+    }
+
 
     /// SK_POISON: shift the next ids by one word.
     pub fn poison(&mut self) {
@@ -154,6 +191,7 @@ impl Spines {
         let len = (old.len() * 2).max(1 << 10);
         self.tab = vec![FREE; len];
         self.bits = len.trailing_zeros();
+        self.reset_dirty();
         let mask = len - 1;
         // milestone 56: by the tags alone (a rehash read each entry's value
         // and spine: two cache misses per entry, 10-12% of the samples on
@@ -165,6 +203,7 @@ impl Spines {
                 j = (j + 1) & mask;
             }
             self.tab[j] = (t, v);
+            self.mark(j);
         }
     }
 
@@ -264,6 +303,7 @@ impl Spines {
     /// (returned: milestone 36 logs it).
     pub fn add(&mut self, slot: Slot, v: V) -> usize {
         self.tab[slot.0] = (slot.1, v);
+        self.mark(slot.0);
         self.n += 1;
         slot.0
     }
@@ -326,6 +366,7 @@ impl Spines {
             // x may move to i unless its home lies cyclically in (i, k]
             if (k.wrapping_sub(home) & mask) >= (k.wrapping_sub(i) & mask) {
                 self.tab[i] = (t, x);
+                self.mark(i);
                 i = k;
             }
         }
@@ -337,6 +378,7 @@ impl Spines {
         let len = old.len().max(1 << 10);
         self.tab = vec![FREE; len];
         self.bits = len.trailing_zeros();
+        self.reset_dirty();
         self.n = 0;
         let mask = len - 1;
         for &(t, v) in old.iter().filter(|e| e.1 != EMPTY && e.1 < vm) {
@@ -346,6 +388,7 @@ impl Spines {
                 j = (j + 1) & mask;
             }
             self.tab[j] = (t, v);
+            self.mark(j);
             self.n += 1;
         }
     }
