@@ -1076,6 +1076,12 @@ pub struct Worker {
     /// milestone 13: each environment as a run of `eslots` (start, length),
     /// oldest entry first: `env_get` is one load
     eloc: Slab<(u32, u32, u64)>,
+    /// per environment: its first child, (value, environment), the push of
+    /// that value on it (KID_NONE: none yet). The first child lives here
+    /// only, not in `env_map`: on Mathlib 70% of new environments are a
+    /// parent's first, and 59% of pushes that find one ask for it. Invariant
+    /// (K): a parent without a first child has no child in `env_map`.
+    kid: Vec<(u32, u32)>,
     eslots: Slab<u32>,
     /// per environment: the mask of entries a frame (a cut environment)
     /// holds, 0 for environments made by pushes
@@ -1530,6 +1536,12 @@ struct Stash {
     sp: Spines,
     projs: Vec<(u32, u32)>,
     eloc: Slab<(u32, u32, u64)>,
+    /// per environment: its first child, (value, environment), the push of
+    /// that value on it (KID_NONE: none yet). The first child lives here
+    /// only, not in `env_map`: on Mathlib 70% of new environments are a
+    /// parent's first, and 59% of pushes that find one ask for it. Invariant
+    /// (K): a parent without a first child has no child in `env_map`.
+    kid: Vec<(u32, u32)>,
     eslots: Slab<u32>,
     ftab: frames::FrameTab,
     fv_ty: Vec<V>,
@@ -1562,7 +1574,7 @@ struct Stash {
 
 macro_rules! sess_tables {
     ($m:ident) => {
-        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
+        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
     };
 }
 
@@ -1594,6 +1606,7 @@ impl Worker {
             sp: Spines::new(slab_cap(spines::SPINE_WORDS)),
             projs: Vec::new(),
             eloc: Slab::new(slab_cap(ENVS_CAP)),
+            kid: Vec::new(),
             eslots: Slab::new(slab_cap(SLOTS_CAP)),
             ftab: frames::FrameTab::default(),
             pdm: vec![[0; 5]; (dm_bits(0) + 1) << DM_MAX],
@@ -1715,6 +1728,7 @@ impl Worker {
                 vals: Slab::new(slab_cap(VALS_CAP)),
                 sp: Spines::new(slab_cap(spines::SPINE_WORDS)),
                 eloc: Slab::new(slab_cap(ENVS_CAP)),
+                kid: Vec::new(),
                 eslots: Slab::new(slab_cap(SLOTS_CAP)),
                 ctab: Vec::new(), ..Default::default() }),
             stash_gen: 0,
@@ -2067,6 +2081,7 @@ impl Worker {
         self.sp.clear(keep_bytes());
         clear_vec(&mut self.projs);
         clear_slab(&mut self.eloc);
+        clear_vec(&mut self.kid);
         clear_slab(&mut self.eslots);
         self.ftab.clear(keep_bytes());
         clear_vec(&mut self.fv_ty);
@@ -2929,6 +2944,28 @@ impl Worker {
         Ok(self.push_env(av, env))
     }
     pub fn push_env(&mut self, v: V, env: u32) -> u32 {
+        if env != EMPTY {
+            let k = self.kid.get(env as usize).copied().unwrap_or(KID_NONE);
+            if k.0 == v && k.1 != NONE {
+                #[cfg(debug_assertions)]
+                self.debug_child(v, env, k.1);
+                return k.1;
+            }
+            if k.1 == NONE {
+                // (K): no child in env_map either; the first is recorded here
+                #[cfg(debug_assertions)]
+                assert!(!self.env_map.contains_key(&(((v as u64) << 32) | env as u64)), "first child of {env} with {v} also in env_map");
+                let n = self.eloc.len() as u32;
+                self.push_loc(v, env);
+                let i = env as usize;
+                if self.kid.len() <= i {
+                    self.kid.resize(i + 1, KID_NONE);
+                }
+                self.kid[i] = (v, n);
+                self.ulog(Undo::Kid(env));
+                return n;
+            }
+        }
         let key = ((v as u64) << 32) | env as u64;
         let n = self.eloc.len() as u32;
         cn!(972);
@@ -2939,6 +2976,18 @@ impl Worker {
             self.ulog(Undo::EnvMap(key));
         }
         e
+    }
+    /// Debug builds: environment `c` is `env` with `v` pushed (its run is the
+    /// parent's and then `v`).
+    #[cfg(debug_assertions)]
+    fn debug_child(&self, v: V, env: u32, c: u32) {
+        let (sp, lp) = self.eloc_of(env);
+        let (sc, lc) = self.eloc_of(c);
+        assert_eq!(lc, lp + 1, "first child {c} of {env}: length");
+        for k in 0..lp {
+            assert_eq!(self.eslots[(sc + k) as usize], self.eslots[(sp + k) as usize], "first child {c} of {env}: entry {k}");
+        }
+        assert_eq!(self.eslots[(sc + lp) as usize], v, "first child {c} of {env}: its value");
     }
     /// The run of a new environment: the parent's run extended in place
     /// when it ends the slots, else copied to the end first.
@@ -10170,6 +10219,8 @@ fn dm_shift(active: u32) -> i32 {
     }
     s
 }
+/// no first child (`Worker::kid`)
+const KID_NONE: (u32, u32) = (0, NONE);
 /// milestone 22: slots of the canonical-application memo `cdm` (2^14 of 20
 /// bytes, 320 KiB per worker; it was 2^16 = 1.3 MiB, which at 4 workers
 /// crowded the shared L2: cycles -4..-5% for +0.2..+0.3% instructions), and

@@ -46,6 +46,8 @@ pub(super) enum Undo {
     /// the memo of an older value, as it was before the write
     Memo(V, Memo),
     EnvMap(u64),
+    /// the first child of this environment was recorded (`Worker::kid`)
+    Kid(u32),
     /// a slot of the spine table / frame table taken (undone in reverse)
     Sp(u32),
     Ft(u32),
@@ -975,6 +977,16 @@ impl Worker {
                     self.env_map.remove(k);
                     continue;
                 }
+                Undo::Kid(p) => {
+                    // the child was made in the region; so were the
+                    // parent's children in env_map after it (K)
+                    if let Some(k) = self.kid.get_mut(*p as usize) {
+                        if k.1 >= r.em {
+                            *k = KID_NONE;
+                        }
+                    }
+                    continue;
+                }
                 Undo::Sp(s) => {
                     if sp_ok {
                         self.sp.unadd(*s as usize);
@@ -1158,6 +1170,7 @@ impl Worker {
         } else {
             self.vals.truncate(r.vm as usize);
             self.eloc.truncate(r.em as usize);
+            self.kid.truncate(r.em as usize);
             self.eslots.truncate(r.esm as usize);
             self.sp.truncate(r.spm as usize);
             self.wlits.truncate(r.wm as usize);
