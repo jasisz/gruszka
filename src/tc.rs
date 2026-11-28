@@ -1261,6 +1261,12 @@ pub struct Worker {
     canon_memo: CMap<(u32, u32, u32), V, 24>,
     /// direct-mapped canonical-application memo: (term, env, ls, generation, value)
     cdm: Vec<[u32; 5]>,
+    /// Inference front: (term, environment, levels, generation, type, the
+    /// checked stamp of icache_hit) by the exact triple, probed before the
+    /// used-entries key of `infer_u` (nitrolean's inference slots; on Mathlib
+    /// 79% of `infer_u` hits are exact repeats). Stamped with the generation
+    /// like `cdm`: a region's close or a new session leaves its entries unread.
+    ifr: Vec<[u32; 6]>,
     /// milestone 17: same_term's pairs, direct-mapped (TDM_MASK + 1 slots)
     tdm: Vec<[u32; 8]>,
     /// on for the declaration (not in inductive groups or the quotient)
@@ -1653,6 +1659,7 @@ impl Worker {
             shash_memo: Default::default(),
             canon_memo: Default::default(),
             cdm: vec![[0; 5]; 1usize << CDM_BITS],
+            ifr: vec![[0; 6]; 1usize << IFR_BITS],
             tdm: vec![[0; 8]; dm_bits(2) + 1],
             p1_active: false,
             p1_left: 0,
@@ -2258,6 +2265,7 @@ impl Worker {
             self.ktab.iter_mut().for_each(|s| *s = 0);
             self.stab.iter_mut().for_each(|s| *s = 0);
             self.cdm.iter_mut().for_each(|s| *s = [0; 5]);
+            self.ifr.iter_mut().for_each(|s| *s = [0; 6]);
             self.tdm.iter_mut().for_each(|s| *s = [0; 8]);
             self.pdm.iter_mut().for_each(|s| *s = [0; 5]);
             self.udm.iter_mut().for_each(|s| *s = [0; 5]);
@@ -6204,17 +6212,31 @@ impl Worker {
         // itself: one table, one probe on a hit, one insert on a miss.
         // Closed terms and wider environments keep `infer_cache`.
         if env != EMPTY {
+            let fi = (hmix(hmix(t as u64, env as u64), ls as u64) >> 20) as usize & ((1 << IFR_BITS) - 1);
+            let f = self.ifr[fi];
+            if f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && (!check || f[5] == self.cur_lp) {
+                if STATS { self.stats.infer_hits += 1; }
+                // release-da: every hit inferred again, the types equal
+                #[cfg(debug_assertions)]
+                {
+                    let w = self.infer_core(t, env, ls, check)?;
+                    assert!(self.defeq(f[4], w)?, "inference front: term {t} in {env}: a type not the inferred one");
+                }
+                return Ok(f[4]);
+            }
             if let Some(u) = self.used_env_id(t, env) {
                 let ukey = ikey2(t, u, ls);
                 if let Some(v) = icache_hit(self.infer_u.get(&ukey), check, self.cur_lp) {
                     if STATS { self.stats.infer_hits += 1; }
                     if STATS { self.stats.infer_u_hits += 1; }
+                    self.ifr_put(fi, t, env, ls, v, check);
                     return Ok(v);
                 }
                 if STATS { self.stats.infer_misses += 1; }
                 let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core(t, env, ls, check)? };
                 icache_put(&mut self.infer_u, ukey, r, check, self.cur_lp);
                 self.ulog(Undo::InferU(ukey));
+                self.ifr_put(fi, t, env, ls, r, check);
                 return Ok(r);
             }
         }
@@ -6306,6 +6328,17 @@ impl Worker {
         icache_put(&mut self.infer_cache, ikey2(t, env, ls), r, check, self.cur_lp);
             self.ulog(Undo::Infer(ikey2(t, env, ls)));
         Ok(r)
+    }
+
+    /// A type into the inference front's slot `i`, with icache_put's rule:
+    /// an infer-only result never replaces a checked one of the same key.
+    #[inline(always)]
+    fn ifr_put(&mut self, i: usize, t: u32, env: u32, ls: u32, v: V, check: bool) {
+        let f = self.ifr[i];
+        if !check && f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && f[5] != NONE {
+            return;
+        }
+        self.ifr[i] = [t, env, ls, self.cgen, v, if check { self.cur_lp } else { NONE }];
     }
 
     /// The head of an application term and its number of arguments.
@@ -10047,6 +10080,8 @@ const PDM_MASK: usize = (1 << 14) - 1;
 /// crowded the shared L2: cycles -4..-5% for +0.2..+0.3% instructions), and
 /// the default session size (the room this frees pays for 8 MiB sessions)
 const CDM_BITS: u32 = 14;
+/// slots of the inference front (`ifr`)
+const IFR_BITS: u32 = 12;
 const SESSION_MIB: usize = 8;
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
