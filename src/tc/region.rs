@@ -58,6 +58,8 @@ pub(super) enum Undo {
     Eq(u64),
     /// milestone 62: a pair's entry in `rr_memo`
     Rr(u64),
+    /// a pair's entry in `deep_races`
+    Deep(u64),
     Infer((u64, u64)),
     InferU((u64, u64)),
     Uenv(Box<[u32]>),
@@ -1025,6 +1027,7 @@ impl Worker {
                 Undo::BigNat(k) if !self.big_map.contains_key(k) => continue,
                 Undo::Eq(pk) if !self.eq_cache.contains_key(pk) => continue,
                 Undo::Rr(pk) if !self.rr_memo.contains_key(pk) => continue,
+                Undo::Deep(pk) if !self.deep_races.contains(pk) => continue,
                 Undo::Infer(k) if !self.infer_cache.contains_key(k) => continue,
                 Undo::InferU(k) if !self.infer_u.contains_key(k) => continue,
                 Undo::LamVar(k) if !self.lam_var.contains_key(k) => continue,
@@ -1036,7 +1039,7 @@ impl Worker {
                 Undo::NmInfer(k) if !self.nm.infer.contains_key(k) => continue,
                 Undo::Nat(k) => self.nat_map.get(k).is_some_and(|&x| self.dv(r, x)),
                 Undo::BigNat(k) => self.big_map.get(k).is_some_and(|&x| self.dv(r, x)),
-                Undo::Eq(pk) | Undo::Rr(pk) => self.dv(r, (pk >> 32) as u32) || self.dv(r, *pk as u32),
+                Undo::Eq(pk) | Undo::Rr(pk) | Undo::Deep(pk) => self.dv(r, (pk >> 32) as u32) || self.dv(r, *pk as u32),
                 Undo::Infer(k) => self.de(r, k.0 as u32) || self.infer_cache.get(k).is_some_and(|x| self.dv(r, x.0)),
                 Undo::InferU(k) => k.0 as u32 >= r.um || self.infer_u.get(k).is_some_and(|x| self.dv(r, x.0)),
                 Undo::LamVar(k) => self.de(r, k.1) || self.lam_var.get(k).is_some_and(|&x| self.dv(r, x)),
@@ -1063,6 +1066,9 @@ impl Worker {
                 }
                 Undo::Rr(pk) => {
                     self.rr_memo.remove(&pk);
+                }
+                Undo::Deep(pk) => {
+                    self.deep_races.remove(&pk);
                 }
                 Undo::Infer(k) => {
                     self.infer_cache.remove(&k);
@@ -1463,9 +1469,9 @@ impl Worker {
     pub(super) fn ulog(&mut self, u: Undo) {
         #[cfg(debug_assertions)]
         if self.reg_poison {
-            if let Undo::Eq(pk) | Undo::Rr(pk) = &u {
+            if let Undo::Eq(pk) | Undo::Rr(pk) | Undo::Deep(pk) = &u {
                 for x in [(*pk >> 32) as u32, *pk as u32] {
-                    assert!(!matches!(self.vals[x as usize].v, Val::Sort(DEAD_LVL)), "eq_cache or rr_memo keyed by dead value {x}");
+                    assert!(!matches!(self.vals[x as usize].v, Val::Sort(DEAD_LVL)), "eq_cache, rr_memo or deep_races keyed by dead value {x}");
                 }
             }
         }
@@ -1576,6 +1582,11 @@ impl Worker {
         for &pk in self.rr_memo.keys() {
             if dv((pk >> 32) as u32) || dv(pk as u32) {
                 bad("rr_memo");
+            }
+        }
+        for &pk in self.deep_races.iter() {
+            if dv((pk >> 32) as u32) || dv(pk as u32) {
+                bad("deep_races");
             }
         }
         for (k, x) in self.infer_cache.iter() {

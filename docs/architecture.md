@@ -915,22 +915,22 @@ is refused, only delayed, so lazy delta's answers stay the reference's.
   its own. Nothing undecided is kept as a fact; one region spans the race
   and rolls back when A wins `true` (U's garbage); otherwise it stays.
   Where a round's stop cut a pair's race (the exponents of both
-  allowances, U known `false`) is kept by pair (`rr_memo`); its keys are
-  value ids, so a region's rollback drops those naming its values
-  (`Undo::Rr`, checked by `SK_REGION_POISON=2`) and a new session clears
-  it. Under each head (`rr_rows`, by row) the side that decided the last
-  race and the allowance of its deciding turn are kept: a new pair starts
-  with that side at that allowance, the other at the base, so a head
-  whose arguments decide (max3's `andB` trees) gives them whole rounds as
-  the reference does, and unfolding gets its turns once the rounds outgrow
-  that allowance. Measured alternatives (build knob `GRUSZKA_RR_ROWS`,
-  max3 at w4): nothing learned 155 G / 20.9 s / 9.1 GB, the side alone
-  81.7 G / 10.8 s, the side at the ticks its turn took, at most half the
-  round, 81.7 G; raising the other side's allowance to a failed side's
-  (dovetailing by work) 111-145 G; the default 76.3 G / 9.7 s. At w4 (plain
-  release, M2): u52 slice 18.9 s / 290.3 G -> 7.1 s / 208.5 G (cut: 7.9 s /
-  207.3 G), max3 9.8 s / 75.3 G -> 9.7 s / 76.2 G (cut: past 120 s),
-  j3syl 30.7 s / 1119.9 G -> 32.0 s / 1121.3 G (cut: past 120 s).
+  allowances, U known `false`) is kept by pair (`rr_memo`), and the race
+  resumes there, the side further along first; its keys are value ids,
+  so a region's rollback drops those naming its values (`Undo::Rr`;
+  `deep_races`, keyed the same way, likewise with `Undo::Deep`; both
+  checked by `SK_REGION_POISON=2`) and a new session clears it. Under
+  each head only the side that decided the last race is kept (`rr_rows`,
+  by row): a new pair starts both sides at the base, that side's turn
+  first. The jump past dead attempts is what makes that enough: without
+  it a head whose arguments decide (max3's `andB` trees) alternates turns
+  of A that end at once with whole turns of U (max3 at w4: 210 G / 30 s /
+  11 GB without the jump, 81.8 G / 10.7 s with it; nothing kept per head
+  155 G). At w4 (plain release, M2, two runs each): u52 slice 18.1 s /
+  290.2 G -> 7.1 s / 208.5 G (cut: 7.9 s / 207.3 G), max3 9.7 s / 75.2 G
+  -> 10.6 s / 81.6 G (cut: past 120 s), j3syl 31.0 s / 1119.8 G -> 30.0-
+  35.5 s / 1121.4 G (cut: past 120 s); CFSG walls at w8 within 0.2% in
+  instructions; Mathlib w8 434.7 -> 436.2 G, w1 420.5 -> 421.3 G.
   Knobs: `SK_RR_TRACE` prints each race and its turns, the stats line
   `RRACE` their outcomes.
   The cut's own numbers, against milestone 61 at w4 (interleaved, medians):

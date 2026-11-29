@@ -1238,15 +1238,16 @@ pub struct Worker {
     /// rollback drops the ones naming its values (`Undo::Rr`), and a new
     /// session clears it
     rr_memo: FxHashMap<u64, RrMemo>,
-    /// the last such race decided under each head (by row): whether the
-    /// arguments decided it, and the exponent of its deciding turn
-    /// (`RR_ROWS`)
-    rr_rows: FxHashMap<u32, (bool, u8)>,
+    /// the side that decided the last such race under each head (by row):
+    /// true for the arguments
+    rr_rows: FxHashMap<u32, bool>,
     /// the pair of the race whose round of R runs (K compares its
     /// arguments; R races only the arguments of the pairs it comes to)
     race_pair: (V, V),
     /// races whose reference went too deep in this declaration: compared by
-    /// the reference alone when the declaration is tried again
+    /// the reference alone when the declaration is tried again (keyed by
+    /// value ids: a region's rollback drops those naming its values,
+    /// `Undo::Deep`)
     deep_races: std::collections::HashSet<u64>,
     stack_base: usize,
     stack_limit: usize,
@@ -8487,7 +8488,7 @@ impl Worker {
         if self.take_deep_ended() {
             // round 0 went too deep: so would every round (`att_too_deep`)
             if STATS { self.stats.race[5] += 1; }
-            self.deep_races.insert(pair_key(a, b));
+            self.deep_race(a, b);
             let (x, y, _) = st;
             return self.lazy_delta_r(x, y, &mut st);
         }
@@ -8597,7 +8598,7 @@ impl Worker {
                 None => {
                     if STATS { self.stats.race[8] += self.ticks.wrapping_sub(st.2) as u64; }
                     if self.take_deep_ended() {
-                        self.deep_races.insert(pair_key(a, b));
+                        self.deep_race(a, b);
                         break;
                     }
                 }
@@ -8606,6 +8607,16 @@ impl Worker {
         if STATS { self.stats.race[5] += 1; }
         let (x, y, _) = st;
         self.lazy_delta_r(x, y, &mut st)
+    }
+
+    /// The race of `a` and `b` went too deep: compared by the reference
+    /// alone from now on in this declaration. The key is value ids: a
+    /// region's rollback drops it with the values (`Undo::Deep`).
+    fn deep_race(&mut self, a: V, b: V) {
+        let k = pair_key(a, b);
+        if self.deep_races.insert(k) {
+            self.ulog(Undo::Deep(k));
+        }
     }
 
     /// Is the ground machine there for this race's pairs (`ground_wanted`:
@@ -9159,14 +9170,12 @@ impl Worker {
     /// doubled each time it runs out (dovetailing: each costs at most
     /// about twice what it would alone; a turn that ends at once on a
     /// comparison known to need more, `defeq`'s dead attempts, takes that
-    /// much at once). A pair whose race a round's
-    /// stop cut resumes at its exponents (`rr_memo`); a new pair under a
-    /// head whose last race was decided (`rr_rows`) starts with the side
-    /// that decided it, at the allowance of its deciding turn, the other
-    /// side at the base (`RR_ROWS`): a head whose arguments decide (max3's
-    /// `andB` trees) gives them the round, as the reference does, and U a
-    /// turn once the rounds outgrow that allowance. The side further along
-    /// takes the first turn. A `false` is the reference's own:
+    /// much at once). A pair whose race a round's stop cut resumes at its
+    /// exponents (`rr_memo`), the side further along first; a new pair
+    /// starts both sides at the base, the first turn to the side that
+    /// decided the last race under the same head (`rr_rows`: the side
+    /// only; max3's `andB` trees are decided by their arguments, u52's
+    /// `Set.Mem` pairs by unfolding). A `false` is the reference's own:
     /// a finished A against a finished U. An interrupted side keeps nothing
     /// as a fact.
     #[inline(never)]
@@ -9180,7 +9189,7 @@ impl Worker {
     fn args_race0(&mut self, a: V, b: V, x: &Args) -> R<DStep> {
         let key = pair_key(a, b);
         let memo = self.rr_memo.get(&key).copied();
-        let row = if RR_ROWS != 0 && memo.is_none() { self.rr_rows.get(&x.ra).copied() } else { None };
+        let row = if memo.is_none() { self.rr_rows.get(&x.ra).copied() } else { None };
         if memo.is_none() && row.is_none() {
             if let Some(same) = self.attempt(Att::RArgs, self.race_b0, |s| s.args_run(x))? {
                 if STATS { self.stats.rrace[0] += 1; }
@@ -9192,39 +9201,15 @@ impl Worker {
             }
         }
         let mut m = memo.unwrap_or_default();
-        let mut a_first = m.ea > m.eu;
-        if let Some((af, e)) = row {
-            a_first = af;
-            if RR_ROWS == 3 {
-                if af { m.ea = e } else { m.eu = e }
-            } else if RR_ROWS == 2 {
-                // at most half of what the round has left
-                let left = self.att_end.wrapping_sub(self.ticks);
-                let mut e = e;
-                while e > 0 && self.race_b0.checked_shl(e as u32).is_none_or(|x| x > left / 2) {
-                    e -= 1;
-                }
-                if af { m.ea = e } else { m.eu = e }
-            }
-        }
+        let a_first = row.unwrap_or(m.ea > m.eu);
         let m0 = m;
         // A's garbage and U's past a true of A are dropped; otherwise U's
         // pair (and A's facts) stay
         let g = if self.reg_wanted() { Some(self.reg_open_marks()) } else { None };
-        let mut used = 0u32;
-        let r = self.args_race1(a, b, x, &mut m, a_first, &mut used);
+        let r = self.args_race1(a, b, x, &mut m, a_first);
         match &r {
             Ok((_, w)) => {
-                if RR_ROWS != 0 {
-                    // ceil(log2(used / base))
-                    let q = used.div_ceil(self.race_b0.max(1));
-                    let mut e = if q <= 1 { 0 } else { (q - 1).ilog2() as u8 + 1 };
-                    if RR_ROWS == 3 {
-                        // the allowance of the deciding turn
-                        e = if *w == RrWin::U { m.eu } else { m.ea };
-                    }
-                    self.rr_rows.insert(x.ra, (*w != RrWin::U, e));
-                }
+                self.rr_rows.insert(x.ra, *w != RrWin::U);
                 if memo.is_some() {
                     self.rr_memo.remove(&key);
                 }
@@ -9248,8 +9233,7 @@ impl Worker {
         }
     }
     /// `args_race` past A's first try: (the step, which side decided).
-    /// `used`: the ticks of the turn that decided.
-    fn args_race1(&mut self, a: V, b: V, x: &Args, m: &mut RrMemo, a_first: bool, used: &mut u32) -> R<(DStep, RrWin)> {
+    fn args_race1(&mut self, a: V, b: V, x: &Args, m: &mut RrMemo, a_first: bool) -> R<(DStep, RrWin)> {
         let base = self.race_b0;
         // the smallest exponent whose allowance is past `n` ticks
         let need_exp = |n: u32| {
@@ -9275,10 +9259,7 @@ impl Worker {
                 // side at the race's whole room: the reference, A without a
                 // budget of its own
                 if STATS { self.stats.rrace[6] += 1; }
-                let t0 = self.ticks;
-                let same = self.args_run(x)?;
-                *used = self.ticks.wrapping_sub(t0);
-                if same {
+                if self.args_run(x)? {
                     return Ok((DStep::Equal, RrWin::ATrue));
                 }
                 self.put_args_no(a, b);
@@ -9301,7 +9282,6 @@ impl Worker {
             self.dead_depth = 0;
             if a_turn {
                 let r = self.attempt(Att::RArgs, al, |s| s.args_run(x))?;
-                *used = self.ticks.wrapping_sub(t0);
                 if trace {
                     eprintln!("RR A {al} under {under} ticks {} -> {:?}", self.ticks.wrapping_sub(t0), r);
                 }
@@ -9334,7 +9314,6 @@ impl Worker {
                 }
             } else {
                 let r = self.attempt(Att::RUnf, al, |s| s.args_race_u(a, b, &mut st_u))?;
-                *used = self.ticks.wrapping_sub(t0);
                 if trace {
                     eprintln!("RR U {al} under {under} ticks {} -> {:?}", self.ticks.wrapping_sub(t0), r);
                 }
@@ -9349,10 +9328,7 @@ impl Worker {
                         // keeps that U is done
                         if STATS { self.stats.rrace[2] += 1; }
                         m.u_false = true;
-                        let t1 = self.ticks;
-                        let same = self.args_run(x)?;
-                        *used = self.ticks.wrapping_sub(t1);
-                        if same {
+                        if self.args_run(x)? {
                             if STATS { self.stats.rrace[3] += 1; }
                             return Ok((DStep::Equal, RrWin::ATrue));
                         }
@@ -10648,13 +10624,7 @@ struct Args {
     sa: u32,
     sb: u32,
 }
-/// milestone 62: what a race of arguments against unfolding learns from
-/// the last one decided under the same head (GRUSZKA_RR_ROWS at build,
-/// for measurements): 0 nothing (U first), 1 the side that decided (it
-/// takes the first turn), 2 that side and the ticks its deciding turn
-/// took (its first allowance, at most half of what the round has left),
-/// 3 that side and its deciding turn's allowance (the default)
-const RR_ROWS: u32 = env_u32(option_env!("GRUSZKA_RR_ROWS"), 3);
+
 
 const SESSION_MIB: usize = 8;
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
