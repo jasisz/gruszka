@@ -7434,10 +7434,7 @@ impl Worker {
             if let Some(&f) = self.eq_cache.get(&pk) {
                 let c = f >> EQ_UNDEC;
                 if f & EQ_KNOWN == 0 && c != 0 && left <= 1u32 << (c - 1) {
-                    if STATS { self.stats.att_dead += 1; }
-                    self.dead_need = 1u32 << (c - 1);
-                    self.dead_depth = self.att_depth;
-                    return self.attempt_stop();
+                    return self.dead_stop(c);
                 }
             }
         }
@@ -9127,6 +9124,7 @@ impl Worker {
 
     /// The arguments of a common regular head (Lean's order in lazy
     /// delta): levels, a cheap refutation, then the spines.
+    #[inline(always)]
     fn args_run(&mut self, x: &Args) -> R<bool> {
         if dstack_on() { dstack_push(b'A', NONE, NONE, self.ticks); }
         let r = self.args_run0(x);
@@ -9347,6 +9345,17 @@ impl Worker {
             }
             a_turn = !a_turn;
         }
+    }
+    /// `defeq`'s dead attempt: a comparison of undecided class `c` (known
+    /// to need more than `1 << (c - 1)` ticks) ends the innermost attempt,
+    /// which is told what it would need (`dead_need`, `dead_depth`).
+    #[cold]
+    #[inline(never)]
+    fn dead_stop<T>(&mut self, c: u8) -> R<T> {
+        if STATS { self.stats.att_dead += 1; }
+        self.dead_need = 1u32 << (c - 1);
+        self.dead_depth = self.att_depth;
+        self.attempt_stop()
     }
     /// Did the turn that just ended under `al` end as a dead attempt (at its
     /// own depth, known to need more than `al`)?
