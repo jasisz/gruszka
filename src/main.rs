@@ -2,7 +2,8 @@
 //!
 //!   gruszka FILE [WORKERS]
 //!
-//! WORKERS defaults to the number of cores (`available_parallelism`); an
+//! WORKERS defaults to the number of physical cores the process may run on
+//! (SMT siblings counted once; `available_parallelism` where unknown); an
 //! `.ndjson` file is packed on that many threads too.
 //! FILE is a `.susz` file (or a lean4export `.ndjson`, packed in-process).
 //! Prints `accepted`, `rejected: <decl>: <why>` or `declined: <why>` and
@@ -351,7 +352,7 @@ fn main() {
     let workers: usize = args
         .get(2)
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        .unwrap_or_else(default_workers)
         .max(1);
     // SK_DECL_INSTR=1: per declaration, this thread's instructions retired
     // and nanoseconds, on stderr:
@@ -895,4 +896,39 @@ fn pin_worker(_wi: usize) {
             }
         }
     }
+}
+
+/// Workers by default: one per physical core among the CPUs this process
+/// may run on. An SMT sibling shares its core's units, L1, L2 and TLB, and
+/// Gruszka keeps a core busy: on a 64-core x86 (128 threads) the Riemann
+/// hypothesis claim took 124 s at 64 workers and 133 s at 128, with 48% more
+/// cycles. Linux reads each allowed CPU's `thread_siblings_list`; elsewhere
+/// (and on any doubt) `available_parallelism`.
+fn default_workers() -> usize {
+    let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+        }
+        let mut mask = [0u64; 16];
+        if unsafe { sched_getaffinity(0, std::mem::size_of_val(&mask), mask.as_mut_ptr()) } == 0 {
+            let mut cores = std::collections::HashSet::new();
+            for cpu in 0..1024usize {
+                if mask[cpu / 64] >> (cpu % 64) & 1 == 0 {
+                    continue;
+                }
+                match std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")) {
+                    Ok(l) => {
+                        cores.insert(l.trim().to_string());
+                    }
+                    Err(_) => return all,
+                }
+            }
+            if !cores.is_empty() {
+                return cores.len().min(all).max(1);
+            }
+        }
+    }
+    all
 }
