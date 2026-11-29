@@ -6333,7 +6333,18 @@ impl Worker {
                 }
                 return Ok(f[4]);
             }
-            if let Some(u) = self.used_env_id(t, env) {
+            // a term reading every entry of its environment gains nothing
+            // from the used-entries key (the environment is hash-consed:
+            // equal entries, one id, the front's key); on Mathlib 9.2 M such
+            // entries were written and 0.36 M read
+            let r = self.trng(t);
+            let all = r <= 63 && (self.used_mask(t) & ((1u64 << r) - 1)).count_ones() == self.eloc_of(env).1;
+            if all {
+                if STATS { self.stats.infer_misses += 1; }
+                let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core(t, env, ls, check)? };
+                self.ifr_put(fi, t, env, ls, r, check);
+                return Ok(r);
+            } else if let Some(u) = self.used_env_id(t, env) {
                 let ukey = ikey2(t, u, ls);
                 if let Some(v) = icache_hit(self.infer_u.get(&ukey), check, self.cur_lp) {
                     if STATS { self.stats.infer_hits += 1; }
