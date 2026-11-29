@@ -885,22 +885,42 @@ is refused, only delayed, so lazy delta's answers stay the reference's.
   `comap e K' =?= K'` (false) by extensionality down to `e x =?= x`, which
   needs `σ = u52neσ 4` in whnf, a `decide` over 462 points (past 13 M
   ticks; each round of the race started it again). Unfolding instead
-  meets in a few steps (`e x0` is `σ * x0 * σ⁻¹`). In R resumed in a
-  round (`Att::RaceR` the innermost attempt), at a pair R came to that is
-  not the race's own (K compares the arguments of that one, with doubling
-  budgets), the arguments of a common regular head now run as an attempt
-  (`Att::RArgs`) under half of what the round has left. Past it R unfolds
-  both sides without marking the arguments different, and the pair is
-  held: R's resume point stays there, so the next round, twice as long,
-  starts with the arguments again; a `false` of the loop past a held pair
-  ends the round undecided; a stuck pair goes on to the rest of
-  `defeq_core`, and if that finds nothing the reference decides again
-  from lazy delta's first pair with no cuts (`hold_off`). So `true` may
-  come from either branch, `false` only from the reference. The race's own
-  pair keeps Lean's order inside R: cutting it too sent R into
-  `toRow`'s unfolding in run124's letter_inv_smul (1.9 s -> past 400 s and
-  11 GB) while the arguments were equal. u52ne_f_normK: 24 s -> 0.6 s
-  (3.5 GB -> 36 MB). Against milestone 61 at w4 (interleaved, medians):
+  meets in a few steps (`e x0` is `σ * x0 * σ⁻¹`).
+  The first form (8bffee7) cut the arguments at half of what the round
+  had left and held the pair; it lost elsewhere (max3Chk_eq and
+  j3SylOK_true past 120 s, where the arguments are the way and
+  unfolding computes) and was switched off (0.2.7). Now the two ways
+  race (`args_race`): in R resumed in a round (`Att::RaceR` the innermost
+  attempt, no such race open), at a pair R came to that is not the
+  race's own (K races the arguments of that one), with more left than
+  `RACE_B0`, A (the arguments: levels, `args_refuted`, the spines;
+  `Att::RArgs`) runs first under `RACE_B0`; then U (both sides unfolded
+  with the cheap `whnf_core`, lazy delta's loop on from there, and at a
+  stuck pair the rest of `defeq_core`, `defeq_tail`: what the reference
+  does past arguments found different; `Att::RUnf`) and A take turns,
+  each under its allowance, doubled each time it runs out. U resumes at
+  its own pair between turns, as R does between rounds; the pairs U's own
+  loop comes to race the same way (`rr_level`: the level of the loop a
+  turn of U runs; a comparison under a turn never races). A `true` of
+  either is the answer; A `false` marks the arguments different and R
+  goes on from U's pair (no work lost); U finished `false`: A runs to its
+  end, and its `false` with U's is the reference's verdict (`DStep::Done`).
+  A turn that ran under the round's stop and ended (a comparison known not
+  to finish in what is left: `defeq`'s dead attempts) ends the round, which
+  resumes the race at that pair. Nothing undecided is kept as a fact; one
+  region spans the race and rolls back when A wins `true` (U's garbage);
+  otherwise it stays. A pair's exponents where its race stopped are kept
+  by pair (`rr_memo`), and the exponents a race was decided at by the
+  head's row (`rr_rows`: the deciding side's, the other at 0); a race
+  starts from them, the side further along first, so a head whose
+  arguments decide (max3's `andB` trees) does not pay U's turns at every
+  pair, and one where unfolding decides does not pay A's. Both are numbers
+  only (no value ids), cleared per declaration. At w4 (plain release, M2):
+  u52 slice 20.3 s / 291.4 G -> 6.85 s / 208.2 G (cut: 7.9 s / 207.3 G),
+  max3 9.3 s / 75.1 G -> 9.6 s / 76.4 G (cut: past 120 s), j3syl 29.6 s /
+  1119.3 G -> 30.2 s / 1121.5 G (cut: past 120 s). Knobs: `SK_RR_TRACE`
+  prints each race and its turns, the stats line `RRACE` their outcomes.
+  The cut's own numbers, against milestone 61 at w4 (interleaved, medians):
   Init 22.92 -> 22.94 G, Std 38.23 -> 38.29 G, Mathlib 423.20 -> 423.04 G
   (2088 -> 2090 MiB), c0f 180.5 -> 180.1 G, LyOm 368.4 -> 368.3 G,
   run349 3585 -> 3582 G, run124 11550 -> 11555 G (8672 -> 8709 MiB);

@@ -813,6 +813,9 @@ enum DStep {
     Next(V, V),
     /// neither side unfolds
     Stuck,
+    /// milestone 62: the race of arguments against unfolding decided the
+    /// comparison (what the loop and `defeq_tail` past it would answer)
+    Done(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -1004,6 +1007,9 @@ pub struct Stats {
     /// (restarted K and M rounds, and R's step cut by a stop), values given
     /// back by abandoned rounds, won by N, N runs that did not decide
     pub race: [u64; 12],
+    /// milestone 62's race of arguments against unfolding: decided by A's
+    /// first try, won by U, U finished first (A to the end), A true, A false
+    pub rrace: [u64; 5],
     /// milestone 53: rules derived, derivations without a rule, fires,
     /// fires whose guards found no branch
     pub rules: [u64; 4],
@@ -1036,11 +1042,14 @@ pub(crate) enum Att {
     /// milestone 61: one step of a side in M, under that side's allowance
     MStep,
     /// milestone 62: the arguments of a common regular head in R resumed
-    /// in a round, under half of what the round has left
+    /// in a round, under their allowance in the race against unfolding
     RArgs,
+    /// milestone 62: both sides of that pair unfolded and lazy delta on
+    /// from there, under its allowance in the same race
+    RUnf,
 }
-pub const ATT_KINDS: usize = 12;
-pub const ATT_NAMES: [&str; ATT_KINDS] = ["r0", "r", "k", "m", "kpair", "meet", "n", "refute", "args", "derive", "mstep", "rargs"];
+pub const ATT_KINDS: usize = 13;
+pub const ATT_NAMES: [&str; ATT_KINDS] = ["r0", "r", "k", "m", "kpair", "meet", "n", "refute", "args", "derive", "mstep", "rargs", "runf"];
 
 pub struct Worker {
     pub env: &'static Env<'static>,
@@ -1203,17 +1212,25 @@ pub struct Worker {
     att_deep: bool,
     att_deep_ended: bool,
     /// milestone 62: lazy delta's own loop is taking a step (`delta_step`
-    /// may cut the arguments of a common regular head short in a round of
-    /// R); `held_step`: it did, the arguments are still undecided
+    /// may race the arguments of a common regular head against unfolding
+    /// in a round of R)
     r_loop: bool,
-    held_step: bool,
-    /// lazy delta came out stuck past arguments it cut short (`defeq_core`
-    /// takes it: a `false` then comes from the reference alone)
-    ld_held: bool,
-    /// the reference deciding after a cut (no cuts inside it)
-    hold_off: u32,
+    /// races of arguments against unfolding open (`args_race`): none starts
+    /// inside another
+    rr_open: u32,
+    /// lazy delta loops open (`lazy_delta_r`), and the level of the one a
+    /// turn of U runs (its pairs race too: U is R from the unfolded pair)
+    ld_level: u32,
+    rr_level: u32,
+    /// the doubling exponents of a pair's arguments-against-unfolding race
+    /// (arguments, unfolding) where it last stopped, by `pair_key`; numbers
+    /// only, so a rollback leaves nothing dangling. Cleared per declaration.
+    rr_memo: FxHashMap<u64, (u8, u8)>,
+    /// the exponents of the last decided race under each head (by row):
+    /// the side that decided at its allowance, the other at 0
+    rr_rows: FxHashMap<u32, (u8, u8)>,
     /// the pair of the race whose round of R runs (K compares its
-    /// arguments; R cuts only the arguments of the pairs it comes to)
+    /// arguments; R races only the arguments of the pairs it comes to)
     race_pair: (V, V),
     /// races whose reference went too deep in this declaration: compared by
     /// the reference alone when the declaration is tried again
@@ -1685,9 +1702,11 @@ impl Worker {
             att_deep: false,
             att_deep_ended: false,
             r_loop: false,
-            held_step: false,
-            ld_held: false,
-            hold_off: 0,
+            rr_open: 0,
+            ld_level: 0,
+            rr_level: u32::MAX,
+            rr_memo: Default::default(),
+            rr_rows: Default::default(),
             race_pair: (NONE, NONE),
             deep_races: Default::default(),
             stack_base: &x as *const u8 as usize,
@@ -2279,6 +2298,9 @@ impl Worker {
         // milestone 24: a panic inside an argument probe left the probe on,
         // and the worker's next declaration declined ("probe budget escaped")
         self.att_depth = 0;
+        self.rr_open = 0;
+        self.ld_level = 0;
+        self.rr_level = u32::MAX;
         self.ground_busy = false;
         // milestone 28: an inductive block's memo names its scratch ids
         self.ind_memo = Default::default();
@@ -2452,7 +2474,13 @@ impl Worker {
     /// There `args_refuted` opens its attempts under the round's stop.
     #[inline(always)]
     fn in_reference(&self) -> bool {
-        self.att_depth == 0 || matches!(self.att_kind, Att::Round0 | Att::RaceR)
+        self.att_depth == 0 || matches!(self.att_kind, Att::Round0 | Att::RaceR | Att::RArgs | Att::RUnf)
+    }
+    /// Is R resumed in a round of the race the innermost attempt (its own
+    /// loop, or that loop past a pair's unfolding in milestone 62's race)?
+    #[inline(always)]
+    fn in_r_round(&self) -> bool {
+        self.att_depth != 0 && matches!(self.att_kind, Att::RaceR | Att::RUnf)
     }
     /// Is an attempt open?
     #[inline(always)]
@@ -8033,32 +8061,10 @@ impl Worker {
         if let Some(r) = self.proof_irrel(a1, b1)? {
             return Ok(r);
         }
-        self.ld_held = false;
         let (a2, b2) = match self.lazy_delta(a1, b1)? {
             Ok(r) => return Ok(r),
             Err(p) => p,
         };
-        if std::mem::take(&mut self.ld_held) {
-            if self.defeq_tail(a2, b2)? {
-                return Ok(true);
-            }
-            // the steps after lazy delta found nothing past arguments a
-            // round of R cut short: the reference decides, from the pair
-            // lazy delta started at
-            let mut st = (a1, b1, self.ticks);
-            self.hold_off += 1;
-            let r = self.lazy_delta_r(a1, b1, &mut st);
-            self.hold_off -= 1;
-            self.ld_held = false;
-            let (a2, b2) = match r? {
-                Ok(r) => return Ok(r),
-                Err(p) => p,
-            };
-            self.hold_off += 1;
-            let r = self.defeq_tail(a2, b2);
-            self.hold_off -= 1;
-            return r;
-        }
         self.defeq_tail(a2, b2)
     }
 
@@ -8850,6 +8856,13 @@ impl Worker {
     /// The reference loop; `st`: the pair it is at (and the tick it came
     /// there), where a later round of the race resumes it.
     fn lazy_delta_r(&mut self, a: V, b: V, st: &mut (V, V, u32)) -> R<Result<bool, (V, V)>> {
+        self.ld_level += 1;
+        let r = self.lazy_delta_r0(a, b, st);
+        self.ld_level -= 1;
+        r
+    }
+    #[inline(always)]
+    fn lazy_delta_r0(&mut self, a: V, b: V, st: &mut (V, V, u32)) -> R<Result<bool, (V, V)>> {
         let mut reg: Option<region::Reg> = None;
         let r = self.lazy_delta_loop(a, b, &mut reg, st);
         let Some(g) = reg else { return r };
@@ -8874,25 +8887,7 @@ impl Worker {
     /// against `true`) unfolds here a step at a time, a million steps with
     /// nothing given back.
     #[inline(always)]
-    fn lazy_delta_loop(&mut self, a: V, b: V, reg: &mut Option<region::Reg>, st: &mut (V, V, u32)) -> R<Result<bool, (V, V)>> {
-        let mut held = false;
-        let r = self.lazy_delta_loop0(a, b, reg, st, &mut held)?;
-        // milestone 62: arguments cut short on the way (`held`) may still
-        // be equal: `true` is an answer; `false` ends the round undecided,
-        // and R resumes at that pair (`st` stays there) with twice the
-        // budget, the arguments first again; stuck goes on to the rest of
-        // `defeq_core`, which takes a `false` only from the reference
-        match r {
-            Ok(false) if held => self.attempt_stop(),
-            Err(_) if held => {
-                self.ld_held = true;
-                Ok(r)
-            }
-            _ => Ok(r),
-        }
-    }
-    #[inline(always)]
-    fn lazy_delta_loop0(&mut self, mut a: V, mut b: V, reg: &mut Option<region::Reg>, st: &mut (V, V, u32), held: &mut bool) -> R<Result<bool, (V, V)>> {
+    fn lazy_delta_loop(&mut self, mut a: V, mut b: V, reg: &mut Option<region::Reg>, st: &mut (V, V, u32)) -> R<Result<bool, (V, V)>> {
         // the region's root: older than it
         let a0 = a;
         loop {
@@ -8915,9 +8910,7 @@ impl Worker {
                     }
                 }
             }
-            if !*held {
-                *st = (a, b, self.ticks);
-            }
+            *st = (a, b, self.ticks);
             self.tick()?;
             // offsets
             // milestone 23: both sides' shapes first, so a literal's
@@ -8942,13 +8935,11 @@ impl Worker {
                 }
             }
             self.r_loop = true;
-            let d = self.delta_step(a, b);
-            if std::mem::take(&mut self.held_step) {
-                *held = true;
-            }
-            match d? {
+            match self.delta_step(a, b)? {
                 DStep::Equal => return Ok(Ok(true)),
                 DStep::Stuck => return Ok(Err((a, b))),
+                // milestone 62's race decided the rest of the loop
+                DStep::Done(r) => return Ok(Ok(r)),
                 DStep::Next(x, y) => {
                     a = x;
                     b = y;
@@ -8993,18 +8984,10 @@ impl Worker {
     fn delta_step(&mut self, a: V, b: V) -> R<DStep> {
         // lazy delta's own loop asked (not a comparison under this step)
         let r_loop = std::mem::take(&mut self.r_loop);
-        // the cut is this step's: it is handed to the loop only once the
-        // step is over, so a loop nested in the step's unfolding (whnf_core
-        // under a K recursor compares types) takes only its own
-        let mut held = false;
-        let r = self.delta_step0(a, b, r_loop, &mut held);
-        if held {
-            self.held_step = true;
-        }
-        r
+        self.delta_step0(a, b, r_loop)
     }
     #[inline(always)]
-    fn delta_step0(&mut self, a: V, b: V, r_loop: bool, held: &mut bool) -> R<DStep> {
+    fn delta_step0(&mut self, a: V, b: V, r_loop: bool) -> R<DStep> {
         let (mut a, mut b) = (a, b);
         let da = self.delta_info(a);
         let db = self.delta_info(b);
@@ -9054,42 +9037,29 @@ impl Worker {
                         if sa != EMPTY && sb != EMPTY && !self.args_no(a, b) {
                             #[cfg(feature = "cnt")]
                             let tk0 = self.ticks;
+                            // milestone 62: in R resumed in a round, at a
+                            // pair other than its race's own, the arguments
+                            // race against unfolding (`args_race`). Round 0,
+                            // R past the race and the race's own pair (K
+                            // races its arguments) compare them to the end
+                            // first, as Lean does.
+                            if r_loop && self.race_pair != (a, b) && self.race_pair != (b, a) && self.rr_here() {
+                                return self.args_race(a, b, ra, la, lb, sa, sb);
+                            }
                             if dstack_on() { dstack_push(b'A', NONE, NONE, self.ticks); }
-                            let run = |s: &mut Self| -> R<bool> {
-                                Ok(if !s.levels_equiv(la, lb)? || s.args_refuted(sa, sb, ra, la)? {
-                                    false
-                                } else {
-                                    s.spines_defeq_skip(sa, sb, ra, la, true)?
-                                })
-                            };
-                            // milestone 62: in R resumed in a round the
-                            // arguments get half of what the round has left;
-                            // past it R unfolds both sides as after a
-                            // failure (nothing is marked different), and the
-                            // next round, twice as long, gives them twice as
-                            // much. Showing arguments different can be a
-                            // whole computation where unfolding meets in a
-                            // few steps. Round 0 and R past the race compare
-                            // them to the end, as Lean does.
-                            let same = if M62_CUT && r_loop && self.hold_off == 0 && self.race_pair != (a, b) && self.race_pair != (b, a) && self.attempting() && self.att_kind == Att::RaceR {
-                                let left = self.att_end.wrapping_sub(self.ticks);
-                                self.attempt(Att::RArgs, (left / 2).max(1), run)
-                            } else {
-                                run(self).map(Some)
-                            };
+                            let same = self.args_run(ra, la, lb, sa, sb);
                             if dstack_on() { dstack_pop(); }
                             let same = same?;
                             #[cfg(feature = "cnt")]
                             {
                                 let d = self.ticks.wrapping_sub(tk0) as u64;
-                                THUNK_KINDS[if same == Some(true) { 700 } else { 701 }].fetch_add(1, Ordering::Relaxed);
-                                THUNK_KINDS[if same == Some(true) { 702 } else { 703 }].fetch_add(d, Ordering::Relaxed);
+                                THUNK_KINDS[if same { 700 } else { 701 }].fetch_add(1, Ordering::Relaxed);
+                                THUNK_KINDS[if same { 702 } else { 703 }].fetch_add(d, Ordering::Relaxed);
                             }
-                            match same {
-                                Some(true) => return Ok(DStep::Equal),
-                                Some(false) => self.put_args_no(a, b),
-                                None => *held = true,
+                            if same {
+                                return Ok(DStep::Equal);
                             }
+                            self.put_args_no(a, b);
                         }
                     }
                     // an abbreviation's arguments first is not Lean's order
@@ -9098,28 +9068,248 @@ impl Worker {
                     if ra == rb && !matches!(ha, Hint::Regular(_)) {
                         let (_, la, sa) = self.const_head(a).unwrap();
                         let (_, lb, sb) = self.const_head(b).unwrap();
-                        if sa != EMPTY && sb != EMPTY && !self.args_no(a, b) && !(self.attempting() && self.att_kind == Att::RaceR) && self.probe_worth(sa, sb, ra) {
+                        if sa != EMPTY && sb != EMPTY && !self.args_no(a, b) && !self.in_r_round() && self.probe_worth(sa, sb, ra) {
                             if self.levels_equiv(la, lb)? && self.probe_args(sa, sb, ra, la)? {
                                 return Ok(DStep::Equal);
                             }
                             self.put_args_no(a, b);
                         }
                     }
-                    let ua = self.unfold(a)?;
-                    let ub = self.unfold(b)?;
-                    match (ua, ub) {
-                        (Some(x), Some(y)) => {
-                            a = self.whnf_core_c(x, true)?;
-                            b = self.whnf_core_c(y, true)?;
-                        }
-                        (Some(x), None) => a = self.whnf_core_c(x, true)?,
-                        (None, Some(y)) => b = self.whnf_core_c(y, true)?,
-                        (None, None) => return Ok(DStep::Stuck),
-                    }
+                    return self.unfold_both(a, b);
                 }
             }
         }
         Ok(DStep::Next(a, b))
+    }
+
+    /// Both sides of a step unfolded (the one that unfolds when the other
+    /// does not), then `whnf_core` (cheap).
+    fn unfold_both(&mut self, a: V, b: V) -> R<DStep> {
+        let ua = self.unfold(a)?;
+        let ub = self.unfold(b)?;
+        Ok(match (ua, ub) {
+            (Some(x), Some(y)) => {
+                let x = self.whnf_core_c(x, true)?;
+                DStep::Next(x, self.whnf_core_c(y, true)?)
+            }
+            (Some(x), None) => DStep::Next(self.whnf_core_c(x, true)?, b),
+            (None, Some(y)) => DStep::Next(a, self.whnf_core_c(y, true)?),
+            (None, None) => DStep::Stuck,
+        })
+    }
+
+    /// The arguments of a common regular head (Lean's order in lazy
+    /// delta): levels, a cheap refutation, then the spines.
+    fn args_run(&mut self, ra: u32, la: u32, lb: u32, sa: u32, sb: u32) -> R<bool> {
+        Ok(if !self.levels_equiv(la, lb)? || self.args_refuted(sa, sb, ra, la)? {
+            false
+        } else {
+            self.spines_defeq_skip(sa, sb, ra, la, true)?
+        })
+    }
+
+    /// Milestone 62: does a common regular head at a step of this loop race
+    /// its arguments against unfolding? In R resumed in a round outside
+    /// every such race, and in U's own loop (U is R past the unfolding:
+    /// the pairs it comes to race the same way), never in a comparison
+    /// under a turn (the arguments' turns, or deeper in U), with more left
+    /// than the race's base.
+    #[inline(always)]
+    fn rr_here(&self) -> bool {
+        self.att_depth != 0
+            && match self.att_kind {
+                Att::RaceR => self.rr_open == 0,
+                Att::RUnf => self.ld_level == self.rr_level,
+                _ => false,
+            }
+            && self.att_end.wrapping_sub(self.ticks) > self.race_b0
+    }
+
+    /// Milestone 62: at a pair R resumed in a round comes to, a common
+    /// regular head, A (the arguments first: `args_run`) races U (both
+    /// sides unfolded, lazy delta on from there, resumed at its own pair
+    /// between turns). Showing arguments different can be a whole
+    /// computation where unfolding meets in a few steps (u52ne_f_normK),
+    /// and unfolding can be a whole computation where the arguments are
+    /// equal (run124's letter_inv_smul). A runs first under the race's
+    /// base; then U and A take turns, each under its allowance, doubled
+    /// each time it runs out (dovetailing: each costs at most about twice
+    /// what it would alone), starting from where this pair's race stopped
+    /// (`rr_memo`) or where the last race under the same head was decided
+    /// (`rr_rows`), the side further along first. A `false` is the reference's own: a finished
+    /// A against a finished U. An interrupted side keeps nothing as a fact.
+    #[inline(never)]
+    fn args_race(&mut self, a: V, b: V, ra: u32, la: u32, lb: u32, sa: u32, sb: u32) -> R<DStep> {
+        let base = self.race_b0;
+        self.rr_open += 1;
+        let r = self.args_race0(a, b, ra, la, lb, sa, sb, base);
+        self.rr_open -= 1;
+        r
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn args_race0(&mut self, a: V, b: V, ra: u32, la: u32, lb: u32, sa: u32, sb: u32, base: u32) -> R<DStep> {
+        if dstack_on() { dstack_push(b'A', NONE, NONE, self.ticks); }
+        let r0 = self.attempt(Att::RArgs, base, |s| s.args_run(ra, la, lb, sa, sb));
+        if dstack_on() { dstack_pop(); }
+        if let Some(same) = r0? {
+            if STATS { self.stats.rrace[0] += 1; }
+            if same {
+                return Ok(DStep::Equal);
+            }
+            self.put_args_no(a, b);
+            return self.unfold_both(a, b);
+        }
+        let key = pair_key(a, b);
+        // where this pair's race stopped, else where the last race under the
+        // same head was decided (the side that decided at its allowance, the
+        // other at the base)
+        let mut ex = match self.rr_memo.get(&key) {
+            Some(&e) => e,
+            None => self.rr_rows.get(&ra).copied().unwrap_or((0, 0)),
+        };
+        let ex0 = ex;
+        // A's garbage and U's past a true of A are dropped; otherwise U's
+        // pair (and A's facts) stay
+        let g = if self.reg_wanted() { Some(self.reg_open_marks()) } else { None };
+        let r = self.args_race1(a, b, ra, la, lb, sa, sb, base, &mut ex);
+        match &r {
+            Ok((_, w)) => {
+                let learned = if *w != RR_U { (ex.0, 0) } else { (0, ex.1) };
+                self.rr_rows.insert(ra, learned);
+                if ex0 != (0, 0) {
+                    self.rr_memo.remove(&key);
+                }
+            }
+            Err(_) if ex != ex0 => {
+                self.rr_memo.insert(key, ex);
+            }
+            Err(_) => {}
+        }
+        match (r, g) {
+            (Ok((d, RR_A_TRUE)), Some(g)) => {
+                self.reg_close(&g, a, a)?;
+                Ok(d)
+            }
+            (r, Some(g)) => {
+                self.reg_keep(&g);
+                r.map(|x| x.0)
+            }
+            (r, None) => r.map(|x| x.0),
+        }
+    }
+    /// `args_race` past A's first try: (the step, which side decided:
+    /// `RR_A_TRUE`, `RR_A` (A false) or `RR_U`).
+    #[allow(clippy::too_many_arguments)]
+    fn args_race1(&mut self, a: V, b: V, ra: u32, la: u32, lb: u32, sa: u32, sb: u32, base: u32, ex: &mut (u8, u8)) -> R<(DStep, u8)> {
+        const EMAX: u8 = 18;
+        let allow = |e: u8| base.checked_shl(e as u32).unwrap_or(1 << 30).min(1 << 30);
+        // U's pair once it unfolded both sides, and the tick it came there
+        let mut st_u: Option<(V, V, u32)> = None;
+        let trace = KNOBS && std::env::var_os("SK_RR_TRACE").is_some();
+        if trace {
+            eprintln!("RR open ex {:?} left {} : {} =?= {}", ex, self.att_end.wrapping_sub(self.ticks), self.vshow(a, 3), self.vshow(b, 3));
+        }
+        // the side further along takes the first turn (U on a tie)
+        let mut a_turn = ex.0 > ex.1;
+        loop {
+            // a turn under the enclosing stop that ended (a comparison
+            // known not to finish in what is left: `defeq`'s dead attempts)
+            // ends the enclosing round: the next round, twice as long,
+            // resumes here
+            let e = if a_turn { ex.0 } else { ex.1 };
+            let (al, t0) = (allow(e), self.ticks);
+            let under = al >= self.att_end.wrapping_sub(t0);
+            if a_turn {
+                if dstack_on() { dstack_push(b'A', NONE, NONE, self.ticks); }
+                let r = self.attempt(Att::RArgs, al, |s| s.args_run(ra, la, lb, sa, sb));
+                if dstack_on() { dstack_pop(); }
+                let r = r?;
+                if trace {
+                    eprintln!("RR A {al} under {under} ticks {} -> {:?}", self.ticks.wrapping_sub(t0), r);
+                }
+                match r {
+                    Some(true) => {
+                        if STATS { self.stats.rrace[3] += 1; }
+                        return Ok((DStep::Equal, RR_A_TRUE));
+                    }
+                    Some(false) => {
+                        // the arguments differ: R goes on from U's pair
+                        if STATS { self.stats.rrace[4] += 1; }
+                        self.put_args_no(a, b);
+                        let d = match st_u {
+                            Some((x, y, _)) => DStep::Next(x, y),
+                            None => self.unfold_both(a, b)?,
+                        };
+                        return Ok((d, RR_A));
+                    }
+                    None if under => return self.attempt_stop(),
+                    None => ex.0 = (ex.0 + 1).min(EMAX),
+                }
+            } else {
+                let r = self.attempt(Att::RUnf, al, |s| s.args_race_u(a, b, &mut st_u))?;
+                if trace {
+                    eprintln!("RR U {al} under {under} ticks {} -> {:?}", self.ticks.wrapping_sub(t0), r);
+                }
+                match r {
+                    Some(true) => {
+                        if STATS { self.stats.rrace[1] += 1; }
+                        return Ok((DStep::Equal, RR_U));
+                    }
+                    Some(false) => {
+                        // U finished, not equal: A to the end decides
+                        if STATS { self.stats.rrace[2] += 1; }
+                        if dstack_on() { dstack_push(b'A', NONE, NONE, self.ticks); }
+                        let same = self.args_run(ra, la, lb, sa, sb);
+                        if dstack_on() { dstack_pop(); }
+                        if same? {
+                            return Ok((DStep::Equal, RR_A_TRUE));
+                        }
+                        self.put_args_no(a, b);
+                        return Ok((DStep::Done(false), RR_U));
+                    }
+                    None if under => return self.attempt_stop(),
+                    None => ex.1 = (ex.1 + 1).min(EMAX),
+                }
+            }
+            a_turn = !a_turn;
+        }
+    }
+    /// U of `args_race`: both sides unfolded (once), then lazy delta's loop
+    /// from there, resumed at `st_u` where its last turn stopped, and, at
+    /// a pair where it is stuck, the rest of `defeq_core` (`defeq_tail`):
+    /// what the reference does past arguments found different.
+    fn args_race_u(&mut self, a: V, b: V, st_u: &mut Option<(V, V, u32)>) -> R<bool> {
+        let mut st = match *st_u {
+            Some(st) => st,
+            None => {
+                let (x, y) = match self.unfold_both(a, b)? {
+                    DStep::Next(x, y) => (x, y),
+                    _ => return self.defeq_tail(a, b),
+                };
+                // the loop's own tests past a step
+                if let Some(r) = self.quick(x, y)? {
+                    return Ok(r);
+                }
+                if self.quick_parts(x, y) {
+                    return Ok(true);
+                }
+                (x, y, self.ticks)
+            }
+        };
+        *st_u = Some(st);
+        let (x, y, _) = st;
+        let lv = std::mem::replace(&mut self.rr_level, self.ld_level + 1);
+        let r = self.lazy_delta_r(x, y, &mut st);
+        self.rr_level = lv;
+        *st_u = Some(st);
+        match r? {
+            Ok(r) => Ok(r),
+            Err((x, y)) => {
+                *st_u = Some((x, y, self.ticks));
+                self.defeq_tail(x, y)
+            }
+        }
     }
 
     /// milestone 17: the arguments of two applications of the same
@@ -9398,6 +9588,8 @@ impl Worker {
             match self.delta_step(a, b)? {
                 DStep::Equal => return Ok(true),
                 DStep::Stuck => break,
+                // only lazy delta's own loop races (`r_loop`)
+                DStep::Done(_) => unreachable!(),
                 DStep::Next(x, y) => {
                     a = x;
                     b = y;
@@ -10132,6 +10324,8 @@ impl Worker {
     pub fn check_decl(&mut self, d: u32) -> R<()> {
         self.reset(d);
         self.deep_races.clear();
+        self.rr_memo.clear();
+        self.rr_rows.clear();
         let (first, _) = self.env.decl_rows[d as usize];
         // quotient, inductive groups, unsafe and partial declarations run in
         // the scratch arena (see STATUS.md, milestone 10)
@@ -10323,8 +10517,10 @@ const FV_ID: u32 = (1 << 28) - 1;
 const CDM_BITS: u32 = 14;
 /// slots of the inference front (`ifr`)
 const IFR_BITS: u32 = 12;
-/// milestone 62's cut of a round's argument comparisons (off: see 0.2.7)
-const M62_CUT: bool = false;
+/// milestone 62: which side decided a race of arguments against unfolding
+const RR_A_TRUE: u8 = 0;
+const RR_A: u8 = 1;
+const RR_U: u8 = 2;
 const SESSION_MIB: usize = 8;
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
