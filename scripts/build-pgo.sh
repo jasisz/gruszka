@@ -42,12 +42,29 @@ fi
     exit 2
 }
 
+# mimalloc's C code prints __DATE__ and __TIME__: the commit's time (clang
+# reads SOURCE_DATE_EPOCH), so one tree builds the same bytes
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    SOURCE_DATE_EPOCH=$(git -C "$root" log -1 --format=%ct 2>/dev/null || echo 0)
+fi
+export SOURCE_DATE_EPOCH
+# no compiler cache (a rustc-wrapper such as sccache): its server compiles
+# C in its own environment, without SOURCE_DATE_EPOCH, and a cached object
+# need not have seen this build's profile
+export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
+
 prof="$target/pgo"
 rm -rf "$prof"
 mkdir -p "$prof"
 cd "$root"
 RUSTFLAGS="$flags -Cprofile-generate=$prof" \
     cargo build --release --locked --bin gruszka --target-dir "$target/instrumented"
+# the build scripts (autocfg's, cc's) are instrumented too and wrote their
+# own profiles while the build ran, different from build to build (hash
+# maps, which scripts ran again); merged in, they moved the profile
+# summary's hot and cold thresholds. Only the training runs count.
+rm -rf "$prof"
+mkdir -p "$prof"
 for t in "${train[@]}"; do
     # every run writes its own raw profile; a verdict other than accepted
     # still trains, but is reported
