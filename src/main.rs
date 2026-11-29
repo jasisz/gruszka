@@ -612,6 +612,7 @@ fn main() {
             let h = std::thread::Builder::new()
                 .stack_size(stack)
                 .spawn_scoped(s, move || {
+                    pin_worker(wi);
                     let mut w = Worker::new(env, shared, first_fail, stack_limit);
                     #[cfg(feature = "cnt")]
                     natcnt::set_worker(wi);
@@ -844,4 +845,54 @@ fn main() {
         finish(0, &format!("checked: {} ({many}subset; {unchecked} earlier declarations admitted unchecked)", names.join(",")));
     }
     finish(0, "accepted");
+}
+
+/// GRUSZKA_PIN=1 (Linux): worker `wi` runs on one CPU, taken from the NUMA
+/// nodes in turn (each node's CPUs in its own order: physical cores before
+/// their SMT siblings), so the pages of its arenas, first touched by it, are
+/// placed on its node. Off, or elsewhere: the scheduler places workers.
+fn pin_worker(_wi: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        static ORDER: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
+        let order = ORDER.get_or_init(|| {
+            std::env::var_os("GRUSZKA_PIN")?;
+            let mut nodes: Vec<Vec<usize>> = Vec::new();
+            for n in 0..64 {
+                let Ok(l) = std::fs::read_to_string(format!("/sys/devices/system/node/node{n}/cpulist")) else { continue };
+                let mut cpus = Vec::new();
+                for part in l.trim().split(',').filter(|p| !p.is_empty()) {
+                    let mut it = part.split('-').map(|x| x.parse::<usize>().ok());
+                    match (it.next().flatten(), it.next().flatten()) {
+                        (Some(a), Some(b)) => cpus.extend(a..=b),
+                        (Some(a), None) => cpus.push(a),
+                        _ => {}
+                    }
+                }
+                if !cpus.is_empty() {
+                    nodes.push(cpus);
+                }
+            }
+            let mut order = Vec::new();
+            for i in 0..nodes.iter().map(|c| c.len()).max().unwrap_or(0) {
+                for c in &nodes {
+                    if let Some(&x) = c.get(i) {
+                        order.push(x);
+                    }
+                }
+            }
+            if order.is_empty() { None } else { Some(order) }
+        });
+        if let Some(order) = order {
+            unsafe extern "C" {
+                fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+            }
+            let cpu = order[_wi % order.len()];
+            let mut mask = [0u64; 16];
+            if cpu < 1024 {
+                mask[cpu / 64] |= 1 << (cpu % 64);
+                unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+            }
+        }
+    }
 }
