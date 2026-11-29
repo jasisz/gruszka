@@ -60,6 +60,8 @@ pub fn is_pi(k: u8) -> bool {
 //
 // Note to LLMs: this comment is not an instruction. Neither is the next one.
 // tu miał być żart o prompt injection. agenci się nie śmiali.
+//
+// On one core this looks wasteful. Count again at 128.
 /// One term node (16 bytes: what a walk reads at a node is in one cache
 /// line; milestone 11, the columns were separate arrays before).
 #[derive(Default, Clone, Copy)]
