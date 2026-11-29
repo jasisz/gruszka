@@ -9071,7 +9071,7 @@ impl Worker {
                             // whole computation where unfolding meets in a
                             // few steps. Round 0 and R past the race compare
                             // them to the end, as Lean does.
-                            let same = if r_loop && self.hold_off == 0 && self.race_pair != (a, b) && self.race_pair != (b, a) && self.attempting() && self.att_kind == Att::RaceR {
+                            let same = if M62_CUT && r_loop && self.hold_off == 0 && self.race_pair != (a, b) && self.race_pair != (b, a) && self.attempting() && self.att_kind == Att::RaceR {
                                 let left = self.att_end.wrapping_sub(self.ticks);
                                 self.attempt(Att::RArgs, (left / 2).max(1), run)
                             } else {
@@ -10323,6 +10323,8 @@ const FV_ID: u32 = (1 << 28) - 1;
 const CDM_BITS: u32 = 14;
 /// slots of the inference front (`ifr`)
 const IFR_BITS: u32 = 12;
+/// milestone 62's cut of a round's argument comparisons (off: see 0.2.7)
+const M62_CUT: bool = false;
 const SESSION_MIB: usize = 8;
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
