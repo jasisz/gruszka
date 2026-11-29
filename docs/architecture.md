@@ -904,22 +904,35 @@ is refused, only delayed, so lazy delta's answers stay the reference's.
   turn of U runs; a comparison under a turn never races). A `true` of
   either is the answer; A `false` marks the arguments different and R
   goes on from U's pair (no work lost); U finished `false`: A runs to its
-  end, and its `false` with U's is the reference's verdict (`DStep::Done`).
-  A turn that ran under the round's stop and ended (a comparison known not
-  to finish in what is left: `defeq`'s dead attempts) ends the round, which
-  resumes the race at that pair. Nothing undecided is kept as a fact; one
-  region spans the race and rolls back when A wins `true` (U's garbage);
-  otherwise it stays. A pair's exponents where its race stopped are kept
-  by pair (`rr_memo`), and the exponents a race was decided at by the
-  head's row (`rr_rows`: the deciding side's, the other at 0); a race
-  starts from them, the side further along first, so a head whose
-  arguments decide (max3's `andB` trees) does not pay U's turns at every
-  pair, and one where unfolding decides does not pay A's. Both are numbers
-  only (no value ids), cleared per declaration. At w4 (plain release, M2):
-  u52 slice 20.3 s / 291.4 G -> 6.85 s / 208.2 G (cut: 7.9 s / 207.3 G),
-  max3 9.3 s / 75.1 G -> 9.6 s / 76.4 G (cut: past 120 s), j3syl 29.6 s /
-  1119.3 G -> 30.2 s / 1121.5 G (cut: past 120 s). Knobs: `SK_RR_TRACE`
-  prints each race and its turns, the stats line `RRACE` their outcomes.
+  end, and its `false` with U's is the reference's verdict
+  (`DStep::Different`). A turn that ends at once on a comparison known not
+  to finish in less (`defeq`'s dead attempts) did no work: the same side
+  goes again with that much at once; a turn that ran under the round's
+  stop and ended so ends the round, which resumes the race at that pair.
+  A side whose allowance reaches the race's room (`RACE_MAX`, the largest
+  round), or a pair whose U is known `false` when a round's stop cut A
+  after it, goes on as the reference: A to its end without a budget of
+  its own. Nothing undecided is kept as a fact; one region spans the race
+  and rolls back when A wins `true` (U's garbage); otherwise it stays.
+  Where a round's stop cut a pair's race (the exponents of both
+  allowances, U known `false`) is kept by pair (`rr_memo`); its keys are
+  value ids, so a region's rollback drops those naming its values
+  (`Undo::Rr`, checked by `SK_REGION_POISON=2`) and a new session clears
+  it. Under each head (`rr_rows`, by row) the side that decided the last
+  race and the allowance of its deciding turn are kept: a new pair starts
+  with that side at that allowance, the other at the base, so a head
+  whose arguments decide (max3's `andB` trees) gives them whole rounds as
+  the reference does, and unfolding gets its turns once the rounds outgrow
+  that allowance. Measured alternatives (build knob `GRUSZKA_RR_ROWS`,
+  max3 at w4): nothing learned 155 G / 20.9 s / 9.1 GB, the side alone
+  81.7 G / 10.8 s, the side at the ticks its turn took, at most half the
+  round, 81.7 G; raising the other side's allowance to a failed side's
+  (dovetailing by work) 111-145 G; the default 76.3 G / 9.7 s. At w4 (plain
+  release, M2): u52 slice 18.9 s / 290.3 G -> 7.1 s / 208.5 G (cut: 7.9 s /
+  207.3 G), max3 9.8 s / 75.3 G -> 9.7 s / 76.2 G (cut: past 120 s),
+  j3syl 30.7 s / 1119.9 G -> 32.0 s / 1121.3 G (cut: past 120 s).
+  Knobs: `SK_RR_TRACE` prints each race and its turns, the stats line
+  `RRACE` their outcomes.
   The cut's own numbers, against milestone 61 at w4 (interleaved, medians):
   Init 22.92 -> 22.94 G, Std 38.23 -> 38.29 G, Mathlib 423.20 -> 423.04 G
   (2088 -> 2090 MiB), c0f 180.5 -> 180.1 G, LyOm 368.4 -> 368.3 G,

@@ -776,7 +776,7 @@ fn main() {
                     }
                     if tc::STATS && w.stats.rrace.iter().any(|&x| x > 0) {
                         let r = w.stats.rrace;
-                        eprintln!("RRACE worker {wi}: first A {} won U {} U done {} A true {} A false {}", r[0], r[1], r[2], r[3], r[4]);
+                        eprintln!("RRACE worker {wi}: first A {} won U {} U false {} then A true {} A true {} A false {} reference A {}", r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
                     }
                     if tc::STATS && w.stats.rules[0] + w.stats.rules[1] > 0 {
                         let r = w.stats.rules;
