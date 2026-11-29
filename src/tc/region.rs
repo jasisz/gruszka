@@ -981,8 +981,9 @@ impl Worker {
                     // the child was made in the region; so were the
                     // parent's children in env_map after it (K)
                     if let Some(k) = self.kid.get_mut(*p as usize) {
-                        if k.1 >= r.em {
-                            *k = KID_NONE;
+                        if k[1] != NONE && k[1] >= r.em {
+                            k[0] = KID_NONE[0];
+                            k[1] = KID_NONE[1];
                         }
                     }
                     continue;
@@ -1117,6 +1118,17 @@ impl Worker {
             // read directly: under SK_REGION_POISON an inner rollback left
             // dead markers here
             let v = self.vals[d as usize].v;
+            if let Val::Clo { env, .. } | Val::CloI { env, .. } | Val::Thunk { env, .. } = v {
+                // a dead first value leaves its environment's record; the
+                // later values on it are dead too and leave vmap below (F)
+                if let Some(f) = self.kid.get_mut(env as usize) {
+                    if f[3] != NONE && f[3] & FV_ID == d {
+                        f[2] = KID_NONE[2];
+                        f[3] = KID_NONE[3];
+                        continue;
+                    }
+                }
+            }
             match v {
                 Val::Neu { spine, .. } if spine != EMPTY => {}
                 _ => {
@@ -1494,6 +1506,11 @@ impl Worker {
                 if x != HOLE && dv(x) {
                     bad(&format!("environment {e}"));
                 }
+            }
+        }
+        for (e, f) in self.kid.iter().enumerate() {
+            if f[3] != NONE && (dv(f[3] & FV_ID) || de(e as u32)) {
+                bad("first value");
             }
         }
         for (k, &x) in self.vmap.iter() {

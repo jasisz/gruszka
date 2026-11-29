@@ -1081,7 +1081,13 @@ pub struct Worker {
     /// only, not in `env_map`: on Mathlib 70% of new environments are a
     /// parent's first, and 59% of pushes that find one ask for it. Invariant
     /// (K): a parent without a first child has no child in `env_map`.
-    kid: Vec<(u32, u32)>,
+    /// and beside it its first closure, closure body or thunk value: (child
+    /// value, child environment, value term, value kind << 28 | value id),
+    /// KID_NONE halves when none yet. The first value lives here only, not
+    /// in `vmap`: on a CFSG certificate all but 0.04% of those values are
+    /// the first on their environment. Invariant (F): an environment
+    /// without a first value has no value of kind 2, 3 or 7 in `vmap`.
+    kid: Vec<[u32; 4]>,
     eslots: Slab<u32>,
     /// per environment: the mask of entries a frame (a cut environment)
     /// holds, 0 for environments made by pushes
@@ -1541,7 +1547,13 @@ struct Stash {
     /// only, not in `env_map`: on Mathlib 70% of new environments are a
     /// parent's first, and 59% of pushes that find one ask for it. Invariant
     /// (K): a parent without a first child has no child in `env_map`.
-    kid: Vec<(u32, u32)>,
+    /// and beside it its first closure, closure body or thunk value: (child
+    /// value, child environment, value term, value kind << 28 | value id),
+    /// KID_NONE halves when none yet. The first value lives here only, not
+    /// in `vmap`: on a CFSG certificate all but 0.04% of those values are
+    /// the first on their environment. Invariant (F): an environment
+    /// without a first value has no value of kind 2, 3 or 7 in `vmap`.
+    kid: Vec<[u32; 4]>,
     eslots: Slab<u32>,
     ftab: frames::FrameTab,
     fv_ty: Vec<V>,
@@ -2892,6 +2904,42 @@ impl Worker {
     fn intern_vmap(&mut self, v: Val, key: (u64, u64)) -> R<V> {
         // one probe: the entry is found or made in place
         let n = self.vals.len();
+        let kind = (key.0 >> 32) as u32;
+        let env = (key.1 >> 32) as u32;
+        if matches!(kind, 2 | 3 | 7) && env != EMPTY {
+            let (term, ls) = (key.0 as u32, key.1 as u32);
+            let i = env as usize;
+            let f = self.kid.get(i).copied().unwrap_or(KID_NONE);
+            if f[3] != NONE {
+                // the term and kind are in the record, the rest of the key
+                // in the value
+                if f[2] == term && f[3] >> 28 == kind {
+                    let x = f[3] & FV_ID;
+                    if vkey(&self.vals[x as usize].v) == key {
+                        return Ok(x);
+                    }
+                }
+            } else {
+                // (F): no such value on `env` in vmap either; the first is
+                // recorded here
+                #[cfg(debug_assertions)]
+                assert!(!self.vmap.contains_key(&key), "first value on {env} also in vmap");
+                if n >= self.vals.cap() {
+                    return decline(VALS_FULL);
+                }
+                cn!(P_MADE);
+                self.vals.push(Rec { v, m: Memo::NEW });
+                debug_assert!((n as u32) <= FV_ID && ls == key.1 as u32);
+                if self.kid.len() <= i {
+                    self.kid.resize(i + 1, KID_NONE);
+                }
+                // no undo entry: a rollback's sweep of the dead values
+                // clears the record of each dead first value
+                self.kid[i][2] = term;
+                self.kid[i][3] = kind << 28 | n as u32;
+                return Ok(n as u32);
+            }
+        }
         cn!(974);
         cn!(980 + (key.0 >> 32) as usize);
         match self.vmap.entry(key) {
@@ -2946,12 +2994,12 @@ impl Worker {
     pub fn push_env(&mut self, v: V, env: u32) -> u32 {
         if env != EMPTY {
             let k = self.kid.get(env as usize).copied().unwrap_or(KID_NONE);
-            if k.0 == v && k.1 != NONE {
+            if k[0] == v && k[1] != NONE {
                 #[cfg(debug_assertions)]
-                self.debug_child(v, env, k.1);
-                return k.1;
+                self.debug_child(v, env, k[1]);
+                return k[1];
             }
-            if k.1 == NONE {
+            if k[1] == NONE {
                 // (K): no child in env_map either; the first is recorded here
                 #[cfg(debug_assertions)]
                 assert!(!self.env_map.contains_key(&(((v as u64) << 32) | env as u64)), "first child of {env} with {v} also in env_map");
@@ -2961,7 +3009,8 @@ impl Worker {
                 if self.kid.len() <= i {
                     self.kid.resize(i + 1, KID_NONE);
                 }
-                self.kid[i] = (v, n);
+                self.kid[i][0] = v;
+                self.kid[i][1] = n;
                 self.ulog(Undo::Kid(env));
                 return n;
             }
@@ -10202,10 +10251,10 @@ fn l2_info() -> (u64, u64, u64) {
 }
 /// The shift for `active` workers: tables of about an eighth of the L2 one
 /// worker gets (its cluster's L2 over the active workers in it, spread
-/// evenly). SK_DM_SHIFT fixes it (measurements).
+/// evenly). SK_DM_SHIFT fixes it (feature `knobs`, measurements).
 fn dm_shift(active: u32) -> i32 {
     static FORCE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    if let Some(s) = *FORCE.get_or_init(|| std::env::var("SK_DM_SHIFT").ok().and_then(|v| v.parse().ok())) {
+    if let Some(s) = *FORCE.get_or_init(|| if KNOBS { std::env::var("SK_DM_SHIFT").ok().and_then(|v| v.parse().ok()) } else { None }) {
         return s.clamp(DM_MIN, DM_MAX);
     }
     let (l2, per, clusters) = l2_info();
@@ -10214,13 +10263,15 @@ fn dm_shift(active: u32) -> i32 {
     let s = ((target / DM_BASE_BYTES as f64).log2().round() as i32).clamp(DM_MIN, DM_MAX);
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
-    if *TRACE.get_or_init(|| std::env::var_os("SK_DM_TRACE").is_some()) && LAST.swap(s, Ordering::Relaxed) != s {
+    if *TRACE.get_or_init(|| KNOBS && std::env::var_os("SK_DM_TRACE").is_some()) && LAST.swap(s, Ordering::Relaxed) != s {
         eprintln!("dm: L2 {} KiB x{} cores x{} clusters, {active} active -> shift {s}", l2 >> 10, per, clusters);
     }
     s
 }
 /// no first child (`Worker::kid`)
-const KID_NONE: (u32, u32) = (0, NONE);
+const KID_NONE: [u32; 4] = [0, NONE, 0, NONE];
+/// the value id in a first-value record (`Worker::kid`); ids stay below 2^28
+const FV_ID: u32 = (1 << 28) - 1;
 /// milestone 22: slots of the canonical-application memo `cdm` (2^14 of 20
 /// bytes, 320 KiB per worker; it was 2^16 = 1.3 MiB, which at 4 workers
 /// crowded the shared L2: cycles -4..-5% for +0.2..+0.3% instructions), and
