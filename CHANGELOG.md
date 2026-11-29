@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.6
+
+Pears from one branch are kept together.
+
+Faster where the cache is the limit, verdicts and memory unchanged. On an
+M2 Pro at 8 workers against 0.2.5: CFSG certificates McertP_Ly 43.6 ->
+29.4 s (-33%) and McertP_HN 66.8 -> 47.7 s (-29%), matG_sU and orderOf_wT
+-10%, MatCert_J4Fix -7%, invol -5%, GRH -3%, mathlib 9.0 -> 8.65 s (-3%),
+FLT -2%, the Riemann hypothesis claim and mathlib at 1 worker unchanged.
+Instructions change by -2..+2%: the time saved is cache misses. On x86
+(Sapphire Rapids, 2 MB of L2 per core) McertP_Ly -24%, matG_sU -10%,
+mathlib -4%. (M2: two alternating comparisons multiplied, 0.2.5 against the
+other four changes below, and those against the first-value record.)
+
+- An environment's first child is recorded beside it, not in the env_map
+  hash map: 70% of new environments on mathlib are a parent's first.
+- The first closure or thunk value on an environment shares that record,
+  not the hash-consing table: on a CFSG certificate all but 0.04% of
+  those values are the first on their environment.
+- Session tables are emptied by the slots written, not filled whole.
+- The direct-mapped caches are sized each session to the L2 a worker
+  gets (its cluster's L2 over the workers active in it), so workers on
+  the tail get bigger ones. Every entry keeps its whole key: the size
+  changes hits, never an answer.
+- Inference looks up the exact term, environment and levels in a small
+  direct-mapped front before its hash map.
+
 ## 0.2.5
 
 27% less pear.
