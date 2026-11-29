@@ -45,6 +45,11 @@ fn mix(h: u64, x: u32) -> u64 {
 }
 
 #[inline(always)]
+fn mix64(h: u64, x: u64) -> u64 {
+    (h.rotate_left(23) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline(always)]
 fn head_words(h: Head) -> (u32, u32, u32) {
     match h {
         Head::FVar(i) => (4, i, 0),
@@ -172,17 +177,35 @@ impl Spines {
         self.d.push(0);
     }
 
+    /// The head in one multiply, then the elims two words a multiply
+    /// (base and extra as one run, so the split does not change the hash);
+    /// an odd last word is paired with EMPTY, never an elim, so runs of
+    /// different lengths differ without mixing the length in.
     #[inline]
     fn hash(&self, head: Head, s: u32, extra: &[u32]) -> u64 {
         let (k, a, b) = head_words(head);
-        let mut h = mix(mix(mix(0x2545_f491_4f6c_dd1d, k), a), b);
-        for &x in self.args(s) {
-            h = mix(h, x);
+        let mut h = ((((a as u64) << 32) | b as u64) ^ ((k as u64) << 61) ^ 0x2545_f491_4f6c_dd1d).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        let w = |x: u32, y: u32| x as u64 | (y as u64) << 32;
+        let bs = self.args(s);
+        let mut i = 0;
+        while i + 1 < bs.len() {
+            h = mix64(h, w(bs[i], bs[i + 1]));
+            i += 2;
         }
-        for &x in extra {
-            h = mix(h, x);
+        let mut j = 0;
+        if i < bs.len() {
+            // one base word left: paired with the first extra one
+            h = mix64(h, w(bs[i], if extra.is_empty() { EMPTY } else { extra[0] }));
+            j = 1;
         }
-        mix(h, (self.len(s) + extra.len()) as u32)
+        while j + 1 < extra.len() {
+            h = mix64(h, w(extra[j], extra[j + 1]));
+            j += 2;
+        }
+        if j < extra.len() {
+            h = mix64(h, w(extra[j], EMPTY));
+        }
+        h
     }
 
     fn grow(&mut self, vals: &[super::Rec]) {
