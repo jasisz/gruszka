@@ -1088,6 +1088,10 @@ pub struct Worker {
     /// the first on their environment. Invariant (F): an environment
     /// without a first value has no value of kind 2, 3 or 7 in `vmap`.
     kid: Vec<[u32; 4]>,
+    /// per value id: the environment holding that value alone (NONE: none
+    /// yet). It lives here only, not in `env_map`: on Mathlib 42% of
+    /// env_map's probes were for such a one-entry environment.
+    senv: Vec<u32>,
     eslots: Slab<u32>,
     /// per environment: the mask of entries a frame (a cut environment)
     /// holds, 0 for environments made by pushes
@@ -1554,6 +1558,10 @@ struct Stash {
     /// the first on their environment. Invariant (F): an environment
     /// without a first value has no value of kind 2, 3 or 7 in `vmap`.
     kid: Vec<[u32; 4]>,
+    /// per value id: the environment holding that value alone (NONE: none
+    /// yet). It lives here only, not in `env_map`: on Mathlib 42% of
+    /// env_map's probes were for such a one-entry environment.
+    senv: Vec<u32>,
     eslots: Slab<u32>,
     ftab: frames::FrameTab,
     fv_ty: Vec<V>,
@@ -1586,7 +1594,7 @@ struct Stash {
 
 macro_rules! sess_tables {
     ($m:ident) => {
-        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
+        $m!(blk, blk_side, blits, wlits, vals, sp, projs, eloc, kid, senv, eslots, ftab, fv_ty, fv_busy, lam_var, var_slots, shash_memo, term_memo, infer_cache, infer_u, unfold_memo, uenv_map, eq_cache, uses0_memo, block_roots, vmap, env_map, proj_map, nat_map, big_map, prop_ind, canon_memo, stab, ctab, wlit_bytes, uenv_next)
     };
 }
 
@@ -1619,6 +1627,7 @@ impl Worker {
             projs: Vec::new(),
             eloc: Slab::new(slab_cap(ENVS_CAP)),
             kid: Vec::new(),
+            senv: Vec::new(),
             eslots: Slab::new(slab_cap(SLOTS_CAP)),
             ftab: frames::FrameTab::default(),
             pdm: vec![[0; 5]; (dm_bits(0) + 1) << DM_MAX],
@@ -1741,6 +1750,7 @@ impl Worker {
                 sp: Spines::new(slab_cap(spines::SPINE_WORDS)),
                 eloc: Slab::new(slab_cap(ENVS_CAP)),
                 kid: Vec::new(),
+                senv: Vec::new(),
                 eslots: Slab::new(slab_cap(SLOTS_CAP)),
                 ctab: Vec::new(), ..Default::default() }),
             stash_gen: 0,
@@ -2094,6 +2104,7 @@ impl Worker {
         clear_vec(&mut self.projs);
         clear_slab(&mut self.eloc);
         clear_vec(&mut self.kid);
+        clear_vec(&mut self.senv);
         clear_slab(&mut self.eslots);
         self.ftab.clear(keep_bytes());
         clear_vec(&mut self.fv_ty);
@@ -2992,6 +3003,28 @@ impl Worker {
         Ok(self.push_env(av, env))
     }
     pub fn push_env(&mut self, v: V, env: u32) -> u32 {
+        if env == EMPTY && v < (1 << 28) {
+            let i = v as usize;
+            let e = self.senv.get(i).copied().unwrap_or(NONE);
+            if e != NONE {
+                #[cfg(debug_assertions)]
+                {
+                    let (s0, l) = self.eloc_of(e);
+                    assert!(l == 1 && self.eslots[s0 as usize] == v, "one-entry environment {e} of {v}");
+                }
+                return e;
+            }
+            #[cfg(debug_assertions)]
+            assert!(!self.env_map.contains_key(&(((v as u64) << 32) | EMPTY as u64)), "one-entry environment of {v} also in env_map");
+            let n = self.eloc.len() as u32;
+            self.push_loc(v, EMPTY);
+            if self.senv.len() <= i {
+                self.senv.resize(i + 1, NONE);
+            }
+            self.senv[i] = n;
+            self.ulog(Undo::Senv(v));
+            return n;
+        }
         if env != EMPTY {
             let k = self.kid.get(env as usize).copied().unwrap_or(KID_NONE);
             if k[0] == v && k[1] != NONE {

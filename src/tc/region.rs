@@ -48,6 +48,8 @@ pub(super) enum Undo {
     EnvMap(u64),
     /// the first child of this environment was recorded (`Worker::kid`)
     Kid(u32),
+    /// the one-entry environment of this value was recorded (`Worker::senv`)
+    Senv(u32),
     /// a slot of the spine table / frame table taken (undone in reverse)
     Sp(u32),
     Ft(u32),
@@ -988,6 +990,14 @@ impl Worker {
                     }
                     continue;
                 }
+                Undo::Senv(v) => {
+                    if let Some(e) = self.senv.get_mut(*v as usize) {
+                        if *e != NONE && *e >= r.em {
+                            *e = NONE;
+                        }
+                    }
+                    continue;
+                }
                 Undo::Sp(s) => {
                     if sp_ok {
                         self.sp.unadd(*s as usize);
@@ -1183,6 +1193,7 @@ impl Worker {
             self.vals.truncate(r.vm as usize);
             self.eloc.truncate(r.em as usize);
             self.kid.truncate(r.em as usize);
+            self.senv.truncate(r.vm as usize);
             self.eslots.truncate(r.esm as usize);
             self.sp.truncate(r.spm as usize);
             self.wlits.truncate(r.wm as usize);
@@ -1506,6 +1517,11 @@ impl Worker {
                 if x != HOLE && dv(x) {
                     bad(&format!("environment {e}"));
                 }
+            }
+        }
+        for (x, &e) in self.senv.iter().enumerate() {
+            if e != NONE && (dv(x as u32) || de(e)) {
+                bad("one-entry environment");
             }
         }
         for (e, f) in self.kid.iter().enumerate() {
