@@ -1563,6 +1563,8 @@ pub struct Worker {
     rules_on: bool,
     /// derived rules split structures by eta (SK_RULE_ETA=0: off)
     pub(super) rule_eta_on: bool,
+    /// derivations stop at Nat operations (SK_RULE_NATSTOP=1 in knobs: on)
+    pub(super) rule_natstop: bool,
     rule_hot: u32,
     rule_check: bool,
     /// milestone 36: `args_refuted` on (SK_ARGS_REFUTE=0 in knobs: off)
@@ -1861,6 +1863,7 @@ impl Worker {
             rl: rules::Rules::default(),
             rules_on: !(KNOBS && std::env::var("SK_RULES").is_ok_and(|s| s == "0")),
             rule_eta_on: !(KNOBS && std::env::var("SK_RULE_ETA").is_ok_and(|s| s == "0")),
+            rule_natstop: KNOBS && std::env::var("SK_RULE_NATSTOP").is_ok_and(|s| s == "1"),
             rule_check: KNOBS && std::env::var("SK_RULE_CHECK").is_ok_and(|s| s == "1"),
             rule_hot: if KNOBS { std::env::var("SK_RULE_HOT").ok().and_then(|s| s.parse().ok()).unwrap_or(rules::RULE_HOT) } else { rules::RULE_HOT },
             loop_states: if KNOBS { std::env::var("SK_LOOP_STATES").ok().and_then(|s| s.parse().ok()).unwrap_or(2) } else { 2 },
@@ -4447,11 +4450,19 @@ impl Worker {
     /// Does value `v` mention variable `fv` (an `fv_ty` index)? Walks the
     /// entries terms read and spines; None when `fuel` runs out.
     fn mentions_fv(&mut self, v: V, fv: u32, fuel: &mut u32) -> Option<bool> {
+        self.mentions_fvr(v, &|i| i == fv, fuel)
+    }
+    #[cfg(debug_assertions)]
+    fn mentions_te(&mut self, term: u32, env: u32, fv: u32, fuel: &mut u32) -> Option<bool> {
+        self.mentions_ter(term, env, &|i| i == fv, fuel)
+    }
+    /// Does `v` mention a variable `p` takes? None: out of fuel.
+    fn mentions_fvr<P: Fn(u32) -> bool>(&mut self, v: V, p: &P, fuel: &mut u32) -> Option<bool> {
         if v == HOLE || !self.has_fvar(v) {
             return Some(false);
         }
         if let Val::Neu { head: Head::FVar(i), spine: EMPTY } = self.val(v) {
-            return Some(i == fv);
+            return Some(p(i));
         }
         if *fuel == 0 {
             return None;
@@ -4459,24 +4470,24 @@ impl Worker {
         *fuel -= 1;
         match self.val(v) {
             Val::Sort(_) | Val::Lit(_) => Some(false),
-            Val::Thunk { term, env, .. } | Val::Clo { term, env, .. } | Val::CloI { term, env, .. } => self.mentions_te(term, env, fv, fuel),
+            Val::Thunk { term, env, .. } | Val::Clo { term, env, .. } | Val::CloI { term, env, .. } => self.mentions_ter(term, env, p, fuel),
             Val::Neu { head, spine } => {
                 match head {
                     Head::FVar(i) => {
-                        if i == fv {
+                        if p(i) {
                             return Some(true);
                         }
                     }
                     Head::Const(..) => {}
                     Head::Stuck(x) => {
-                        if self.mentions_fv(x, fv, fuel)? {
+                        if self.mentions_fvr(x, p, fuel)? {
                             return Some(true);
                         }
                     }
                 }
                 for i in 0..self.sp.len(spine) {
                     let e = self.sp.args(spine)[i];
-                    if e & PROJ_BIT == 0 && self.mentions_fv(e, fv, fuel)? {
+                    if e & PROJ_BIT == 0 && self.mentions_fvr(e, p, fuel)? {
                         return Some(true);
                     }
                 }
@@ -4485,13 +4496,13 @@ impl Worker {
         }
     }
     /// Does an entry of `env` that `term` reads mention variable `fv`?
-    fn mentions_te(&mut self, term: u32, env: u32, fv: u32, fuel: &mut u32) -> Option<bool> {
+    fn mentions_ter<P: Fn(u32) -> bool>(&mut self, term: u32, env: u32, p: &P, fuel: &mut u32) -> Option<bool> {
         for i in 0..self.trng(term) {
             if !self.uses_var(term, i) {
                 continue;
             }
             let Some(x) = self.env_at(env, i) else { break };
-            if self.mentions_fv(x, fv, fuel)? {
+            if self.mentions_fvr(x, p, fuel)? {
                 return Some(true);
             }
         }
@@ -5220,6 +5231,7 @@ impl Worker {
         Ok(Some(self.apply_elims(r, &elims[k..])?))
     }
 
+
     /// The rule recursor `row` takes on major premise `major` and the
     /// constructor's fields: the major premise brought to a constructor as
     /// the recursor reduces it (K, structure eta, literals).
@@ -5819,6 +5831,22 @@ impl Worker {
         // stuck: `Nat.ble 131072 =?= fun m => Nat.ble 131072 m` unfolded
         // the left side and left the right one, and the two never met
         // (CFSG KernelCensus.Fi22K.T2.walkT2).
+        // a derivation stops at an operation the kernel computes on
+        // literals: its leaf is that application, which the call reduces
+        // further once its operands are the call's (the reference's reduct:
+        // with literals the operation is computed, not unfolded)
+        // (only an application over the derivation's own variables: a
+        // value without them is the session's, whose memos must stay the
+        // reference's)
+        if self.env.nat_op[row as usize] != 0 && self.rule_natstop && self.rl_deriving() {
+            let vs = self.rl_vars();
+            let mut fuel = 256u32;
+            let own = self.mentions_fvr(v, &|i| vs.contains(&i), &mut fuel);
+            self.rl_vars_back(vs);
+            if own == Some(true) {
+                return Ok(None);
+            }
+        }
         let Some(body) = self.decl_value(row)? else { return Ok(None) };
         if self.trng(body) != 0 {
             return Ok(None);

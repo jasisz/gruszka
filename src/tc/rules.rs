@@ -96,6 +96,10 @@ enum Tn {
     /// `Val::Clo` (0), `Val::CloI` (1), a thunk (2) over the environment
     /// `tel[s..s + n]` (oldest entry first)
     Clo { kind: u8, term: u32, ls: u32, s: u32, n: u32 },
+    /// node `0`, which the template reaches more than once: made once per
+    /// fire, as the derivation's value was one value (a leaf `x + x` adds
+    /// one thunk to itself, not two copies of it)
+    Share(u32),
 }
 
 #[derive(Default)]
@@ -112,6 +116,9 @@ pub(super) struct Rules {
     /// literals: no rule (with literals the operation is computed, not
     /// unfolded, so its reduct is not the reference's)
     nat_unfolded: bool,
+    /// the variables of the running derivation (its type's, then the
+    /// slots'): values that mention one are the derivation's own
+    vars: Vec<u32>,
     /// the worker's ticks seen and the ticks spent deriving (RULE_SHARE)
     work: u64,
     spent: u64,
@@ -150,6 +157,18 @@ struct Slot {
 }
 
 impl Worker {
+    #[inline(always)]
+    pub(super) fn rl_deriving(&self) -> bool {
+        self.rl.deriving
+    }
+    /// the running derivation's variables (its type's and its slots')
+    /// (taken: `rl_vars_back` returns them)
+    pub(super) fn rl_vars(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.rl.vars)
+    }
+    pub(super) fn rl_vars_back(&mut self, vs: Vec<u32>) {
+        self.rl.vars = vs;
+    }
     #[inline(always)]
     pub(super) fn rl_nat_unfolded(&mut self) {
         if self.rl.deriving {
@@ -241,17 +260,19 @@ impl Worker {
     /// that one step at a time), so without this a later loop that comes to
     /// the same state fires again where an unfolding would have found its
     /// memo (magma-list-deep-n36: 3.37 M fires for 0.84 M distinct steps).
-    /// Not for a big literal result (it would be held by every state).
+    /// A big literal result only as the first fired state's whnf: a call
+    /// that comes to that state again finds it there, and the other states
+    /// do not hold it (memos of a loop's states held 0.7 GB of CFSG's rowOK
+    /// literals, `wstates_settle`).
     pub(super) fn fstates_settle(&mut self, fb: usize, r: V) {
         if self.rl.fstates.len() == fb {
             return;
         }
-        if !(matches!(self.val(r), Val::Lit(_)) && !self.is_small_nat(r)) {
-            for i in fb..self.rl.fstates.len() {
-                let c = self.rl.fstates[i];
-                if c != r && self.memo_at(c).whnf == NONE {
-                    self.memo_w(c).whnf = r;
-                }
+        let end = if matches!(self.val(r), Val::Lit(_)) && !self.is_small_nat(r) { fb + 1 } else { self.rl.fstates.len() };
+        for i in fb..end {
+            let c = self.rl.fstates[i];
+            if c != r && self.memo_at(c).whnf == NONE {
+                self.memo_w(c).whnf = r;
             }
         }
         self.rl.fstates.truncate(fb);
@@ -435,11 +456,14 @@ impl Worker {
         // compare x with y and take the rule)
         let one = self.lv.succ(ZERO);
         let s0 = self.intern(Val::Sort(one))?;
+        self.rl.vars.clear();
+        self.rl.vars.push(self.fv_ty.len() as u32);
         let ty = self.fresh(s0)?;
         let mut slots: Vec<Slot> = Vec::with_capacity(arity as usize);
         for _ in 0..arity {
             let x = self.fresh(ty)?;
             let Val::Neu { head: Head::FVar(i), .. } = self.val(x) else { unreachable!() };
+            self.rl.vars.push(i);
             slots.push(Slot { var: x, fv: i, split: None });
         }
         let base = self.rl.nodes.len();
@@ -499,7 +523,8 @@ impl Worker {
             for _ in 0..n {
                 let x = self.fresh(ty)?;
                 let Val::Neu { head: Head::FVar(i), .. } = self.val(x) else { unreachable!() };
-                    slots.push(Slot { var: x, fv: i, split: None });
+                self.rl.vars.push(i);
+                slots.push(Slot { var: x, fv: i, split: None });
             }
             let head = self.mk_const(crow, cl)?;
             slots[s].split = Some((head, k, n));
@@ -628,6 +653,11 @@ impl Worker {
             return Some(self.rule_tn(Tn::Slot(s as u16)));
         }
         if let Some(&t) = memo.get(&v) {
+            if matches!(self.rl.tn[t as usize], Tn::Neu { .. } | Tn::Clo { .. }) {
+                let n = self.rl.tn[t as usize];
+                let i = self.rule_tn(n);
+                self.rl.tn[t as usize] = Tn::Share(i);
+            }
             return Some(t);
         }
         *count += 1;
@@ -708,7 +738,7 @@ impl Worker {
             match self.rl.nodes[node as usize] {
                 Node::Leaf(None) => break,
                 Node::Leaf(Some(t)) => {
-                    let v = self.rule_inst(t, &bind)?;
+                    let v = self.rule_inst(t, &bind, &mut SmallVec::new())?;
                     if STATS { self.stats.rules[2] += 1; }
                     if KNOBS && self.stats.rules[2] & 0x3ffff == 0 && std::env::var_os("SK_RULE_TRACE").is_some() {
                         eprintln!("FIRE rule {i} args {} arity {arity} leaf {}", args.len(), self.rule_show(t, 3));
@@ -860,12 +890,21 @@ impl Worker {
                 o + ")"
             }
             Tn::Clo { kind, term, n, .. } => format!("{}[t{term} env{n}]", ["clo", "cloi", "th"][kind as usize]),
+            Tn::Share(i) => format!("^{}", self.rule_show(i, d)),
         }
     }
 
     /// Makes template node `t` with the slots bound to `bind`.
-    fn rule_inst(&mut self, t: u32, bind: &[V]) -> R<V> {
+    fn rule_inst(&mut self, t: u32, bind: &[V], made: &mut SmallVec<[(u32, V); 8]>) -> R<V> {
         match self.rl.tn[t as usize] {
+            Tn::Share(i) => {
+                if let Some(&(_, v)) = made.iter().find(|&&(k, _)| k == i) {
+                    return Ok(v);
+                }
+                let v = self.rule_inst(i, bind, made)?;
+                made.push((i, v));
+                Ok(v)
+            }
             Tn::Slot(s) => Ok(bind[s as usize]),
             Tn::Hole => Ok(HOLE),
             Tn::Const(r, l) => self.mk_const(r, l),
@@ -873,11 +912,11 @@ impl Worker {
             Tn::Nat(k) => self.mk_nat(BigUint::from(k)),
             Tn::Lit(i) => self.lit_value(i),
             Tn::Neu { head, s, n } => {
-                let h = self.rule_inst(head, bind)?;
+                let h = self.rule_inst(head, bind, made)?;
                 let mut es: SmallVec16 = SmallVec16::new();
                 for j in s..s + n {
                     let e = self.rl.tel[j as usize];
-                    es.push(if e & PROJ_BIT != 0 { e } else { self.rule_inst(e, bind)? });
+                    es.push(if e & PROJ_BIT != 0 { e } else { self.rule_inst(e, bind, made)? });
                 }
                 self.apply_elims(h, &es)
             }
@@ -885,7 +924,7 @@ impl Worker {
                 let mut c: SmallVec16 = SmallVec16::new();
                 for j in s..s + n {
                     let e = self.rl.tel[j as usize];
-                    c.push(self.rule_inst(e, bind)?);
+                    c.push(self.rule_inst(e, bind, made)?);
                 }
                 let env = self.rule_env(&c);
                 match kind {

@@ -1123,6 +1123,37 @@ matchers and rule fires by constant.
   unfolds as before. `List.get._f` takes the list, the `Fin` and the index
   literal in one fire per cell, where it fired on the list and then took
   `Fin.rec` and `Nat.casesOn` itself.
+- *Derivations may stop at Nat operations (off; `SK_RULE_NATSTOP=1` in
+  knobs).* A derivation that comes to a Nat operation the kernel computes
+  on literals makes no rule (with literals the operation is computed, not
+  unfolded). With the knob, applied to values that mention the
+  derivation's own variables, the operation ends the form instead: the leaf
+  is that application (`List.length._f`: `f.0 + 1` as `Nat.add f.0 1`),
+  which a call reduces further with its literals, the reference's reduct.
+  Those variables are never taken by a binder (`fresh`, not `pick_var`), so
+  no memo of a session value changes. It takes lrat04 52.9 -> 44.6 G,
+  lrat05 242 -> 214 G (4.9 -> 4.3 GB), php5 14.1 -> 11.8 G, McertP_Ly
+  184 -> 171 G, but CFSG's MatCert_J4Fix 4497 -> 5251 G (+17%): the rule
+  of `CFSG.KC.M1F2.mulF` (leaf `Nat.lor row (Nat.rec .. k)`) makes its
+  rows' `vmF` run 1.5 times as often as the unfolding does (1.33 M against
+  0.90 M calls, as many `mulF` calls). Not a memo the fired states miss
+  (memoizing every fired state's result, or keeping the fired leaf as the
+  state's unfolding: no change), not regions nor the ground machine (the
+  gap stays with either off), not the leaf closures' environments (made as
+  pushes where the derivation's were: no change); not understood, so off.
+  A retirement latch (a rule ending in big literals in most of its fires
+  dropped for the worker's run) recovered MatCert, but with fixed counts
+  and a history-dependent one-way switch.
+- *A template node reached twice is made once per fire (`Tn::Share`).* The
+  template is a graph (`rule_tmpl` keeps one node per value), but the leaf
+  was made as a tree: a node under two parents became two values, each
+  reduced on its own. A leaf `x + x` over a recursive call doubles the work
+  at every level: CFSG's `KernelWordRelK.LComm` (lc7, lc8, lc10) ran past
+  2700 s with the Nat stop on (slice: 2.9 s before it, past 120 s with it,
+  2.4 s with the node shared).
+- *Big literal results.* A fired loop that ends in a big literal gives it
+  as whnf to its first fired state only (before: to none; every state
+  holding it is what `wstates_settle` avoids).
 
 **Names in heavy declarations.** After a declaration has created 1 M values
 or performed 10 K unfoldings, inference and definitional equality are also
