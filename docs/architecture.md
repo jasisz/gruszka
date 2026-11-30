@@ -1106,6 +1106,24 @@ wordElt_toVec -15%, rowOK -15%, m6c -6%; matG_sU +5%, HNGiant +2.6%; the
 sum of their peaks 71.0 -> 60.9 GB); Init -1.0%, Std -0.6%, con-leche
 -2.4%, etale -0.6%, Mathlib -0.1%, peaks equal or lower.
 
+**Rules for structural recursion (milestone 64).** LRAT certificates checked
+by `decide` (LRAT-Catcher's kernel checker) walk lists: arrays are lists, and
+every `a[i]!`, `a.size`, `a.set` and `a.push` goes down one with a structural
+recursion (`brecOn`), a few rule fires and recursor steps per cell.
+`SK_UNFOLD_HIST` (knobs) counts unfoldings, iota steps by recursor, casesOn,
+matchers and rule fires by constant.
+
+- *Structures split by eta (`Node::Eta`).* A rule's derivation stopped at a
+  recursor of a structure (`Fin.rec` in `List.get._f`'s match on the index),
+  which reduces without its major in whnf. Such a recursor at the root of the
+  form, eliminating into every sort, waiting on a variable, is now split too:
+  its guard only forces the slot, as the recursor's rule forces its major
+  before structure eta, and takes the branch when that is a constructor
+  application (then the rule reads its fields, as iota does); anything else
+  unfolds as before. `List.get._f` takes the list, the `Fin` and the index
+  literal in one fire per cell, where it fired on the list and then took
+  `Fin.rec` and `Nat.casesOn` itself.
+
 **Names in heavy declarations.** After a declaration has created 1 M values
 or performed 10 K unfoldings, inference and definitional equality are also
 remembered under *names*. A name represents the substituted, unreduced term

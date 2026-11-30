@@ -394,6 +394,18 @@ thread_local! {
     pub(crate) static DSTACK_ON: bool = std::env::var_os("SK_DSTACK").is_some();
     pub(crate) static DSTACK: std::cell::RefCell<Vec<(u8, V, V, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+/// knobs, SK_UNFOLD_HIST: one event of kind `k` (1 iota, 2 casesOn, 3
+/// rule fire, 4 matcher) at constant `row`
+#[inline(always)]
+pub(crate) fn uhist(k: u32, row: u32) {
+    if KNOBS {
+        UHIST.with(|h| {
+            if let Some(h) = h.borrow_mut().as_mut() {
+                *h.entry(row | k << 28).or_insert(0) += 1;
+            }
+        });
+    }
+}
 #[inline(always)]
 pub(crate) fn dstack_on() -> bool {
     KNOBS && DSTACK_ON.with(|x| *x)
@@ -1549,6 +1561,8 @@ pub struct Worker {
     /// before a derivation
     rl: rules::Rules,
     rules_on: bool,
+    /// derived rules split structures by eta (SK_RULE_ETA=0: off)
+    pub(super) rule_eta_on: bool,
     rule_hot: u32,
     rule_check: bool,
     /// milestone 36: `args_refuted` on (SK_ARGS_REFUTE=0 in knobs: off)
@@ -1846,6 +1860,7 @@ impl Worker {
             wfront: Vec::new(),
             rl: rules::Rules::default(),
             rules_on: !(KNOBS && std::env::var("SK_RULES").is_ok_and(|s| s == "0")),
+            rule_eta_on: !(KNOBS && std::env::var("SK_RULE_ETA").is_ok_and(|s| s == "0")),
             rule_check: KNOBS && std::env::var("SK_RULE_CHECK").is_ok_and(|s| s == "1"),
             rule_hot: if KNOBS { std::env::var("SK_RULE_HOT").ok().and_then(|s| s.parse().ok()).unwrap_or(rules::RULE_HOT) } else { rules::RULE_HOT },
             loop_states: if KNOBS { std::env::var("SK_LOOP_STATES").ok().and_then(|s| s.parse().ok()).unwrap_or(2) } else { 2 },
@@ -2052,8 +2067,9 @@ impl Worker {
             if let Some(h) = h.borrow().as_ref() {
                 let mut v: Vec<(u64, u32)> = h.iter().map(|(&r, &c)| (c, r)).collect();
                 v.sort_unstable_by(|a, b| b.cmp(a));
-                for (c, r) in v.into_iter().take(40) {
-                    eprintln!("UH {c:>12} {}", self.env.name_str(self.consts[r as usize].name));
+                for (c, r) in v.into_iter().take(60) {
+                    let k = ["unf", "iota", "cases", "fire", "match"][(r >> 28) as usize];
+                    eprintln!("UH {c:>12} {k:<5} {}", self.env.name_str(self.consts[(r & 0x0fff_ffff) as usize].name));
                 }
             }
         });
@@ -5120,6 +5136,7 @@ impl Worker {
                 CKind::Rec { .. } => {
                     if let Some(r) = self.iota(row, llr, &elims)? {
                         if STATS { self.stats.iota += 1; }
+                        uhist(1, row);
                         return Ok((r, true));
                     }
                 }
@@ -5506,6 +5523,7 @@ impl Worker {
         }
         xs.extend_from_slice(&args[l as usize..]);
         self.stats.match_direct += 1;
+        uhist(4, row);
         Ok(Some(self.apply_many(minor, &xs)?))
     }
 
@@ -5530,6 +5548,7 @@ impl Worker {
         let mut xs: ArgVec = fields;
         xs.extend_from_slice(&args[l as usize..]);
         self.stats.cases_direct += 1;
+        uhist(2, row);
         Ok(Some(self.apply_many(minor, &xs)?))
     }
 

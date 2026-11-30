@@ -56,6 +56,11 @@ enum Node {
     Leaf(Option<u32>),
     /// the slot whose whnf picks the branch, the branches' range
     Split { slot: u16, start: u32, len: u16 },
+    /// a slot whose recursor is a structure's (one branch): the slot is
+    /// only forced, as the recursor's rule forces its major before structure
+    /// eta; a constructor application takes the branch, anything else (which
+    /// the kernel would expand by eta) unfolds as before
+    Eta { slot: u16, branch: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +215,7 @@ impl Worker {
         }
         let r = self.rule_fire(i, args)?;
         if let Some(x) = r {
+            uhist(3, row);
             if !self.rl.deriving {
                 self.rl.fstates.push(c);
             }
@@ -396,7 +402,7 @@ impl Worker {
         // fire, where the unfolding's beta walks lambdas without making
         // them (Pestka's DerivedRules: such leaves saved nothing on Init;
         // CFSG's m6c: +13% instructions)
-        let keep = root.is_some_and(|r| matches!(self.rl.nodes[r as usize], Node::Split { .. })) && !self.rl.nat_unfolded && unfolds as usize > forms;
+        let keep = root.is_some_and(|r| matches!(self.rl.nodes[r as usize], Node::Split { .. } | Node::Eta { .. })) && !self.rl.nat_unfolded && unfolds as usize > forms;
         if !keep {
             self.rl.nodes.truncate(n0);
             self.rl.branches.truncate(b0);
@@ -411,6 +417,7 @@ impl Worker {
                 Node::Leaf(Some(t)) => format!("{}", self.rule_show(*t, 3)),
                 Node::Leaf(None) => "-".into(),
                 Node::Split { slot, len, .. } => format!("split#{slot}/{len}"),
+                Node::Eta { slot, .. } => format!("eta#{slot}"),
             }).collect();
             eprintln!("RULE {} arity {arity} unfolds {unfolds} forms {forms} ticks {spent}: {}", self.env.name_str(self.consts[row as usize].name), leaves.join(" | "));
         }
@@ -460,7 +467,7 @@ impl Worker {
                 return Ok(Some(self.rule_node(Node::Leaf(t))));
             }};
         }
-        let Some((s, rrow, rllr)) = split else { leaf!() };
+        let Some((s, rrow, rllr, eta)) = split else { leaf!() };
         let CKind::Rec { rules, .. } = &self.env.consts[rrow as usize].kind else { leaf!() };
         let rules: SmallVec<[u32; 8]> = rules.iter().map(|r| r.0).collect();
         // renovation: a flagged recursor without rules never reduces (no
@@ -492,7 +499,7 @@ impl Worker {
             for _ in 0..n {
                 let x = self.fresh(ty)?;
                 let Val::Neu { head: Head::FVar(i), .. } = self.val(x) else { unreachable!() };
-                slots.push(Slot { var: x, fv: i, split: None });
+                    slots.push(Slot { var: x, fv: i, split: None });
             }
             let head = self.mk_const(crow, cl)?;
             slots[s].split = Some((head, k, n));
@@ -505,6 +512,12 @@ impl Worker {
         let start = self.rl.branches.len() as u32;
         let len = bs.len() as u16;
         self.rl.branches.extend(bs);
+        if eta {
+            if len != 1 {
+                return Ok(None);
+            }
+            return Ok(Some(self.rule_node(Node::Eta { slot: s as u16, branch: start })));
+        }
         Ok(Some(self.rule_node(Node::Split { slot: s as u16, start, len })))
     }
 
@@ -533,7 +546,8 @@ impl Worker {
     /// recursor. Not K-like recursors and not structures: they reduce
     /// without bringing the major to a constructor (K, structure eta), and
     /// a guard would bring it there.
-    fn rule_blocker(&mut self, r: V, slots: &[Slot]) -> R<Option<(usize, u32, u32)>> {
+    fn rule_blocker(&mut self, r: V, slots: &[Slot]) -> R<Option<(usize, u32, u32, bool)>> {
+        let r0 = r;
         let mut r = r;
         for _ in 0..BLOCKER_DEPTH {
             let Some((row, llr, spine)) = self.const_head(r) else { return Ok(None) };
@@ -555,13 +569,24 @@ impl Worker {
             }
             let Some(&ind) = self.env.rec_major.get(&row) else { return Ok(None) };
             let irow = self.env.known_row(ind);
-            if irow == NONE || !self.visible(irow) || self.structure_like(irow) {
+            if irow == NONE || !self.visible(irow) {
                 return Ok(None);
             }
-            let m = self.whnf(elims[mi])?;
+            // a structure the recursor takes apart by eta (the kernel's
+            // `to_ctor_when_structure`: its major is never reduced) is
+            // split by eta, the outermost recursor only (an inner one's
+            // major is reduced by the outer recursor first)
+            let eta = self.structure_like(irow);
+            if eta && (r0 != r || !self.rec_elim_any_sort(row) || !self.rule_eta_on) {
+                return Ok(None);
+            }
+            let m = if eta { self.force(elims[mi])? } else { self.whnf(elims[mi])? };
             if let Val::Neu { head: Head::FVar(i), spine: EMPTY } = self.val(m) {
                 let s = slots.iter().position(|s| s.fv == i && s.split.is_none());
-                return Ok(s.map(|s| (s, row, llr)));
+                return Ok(s.map(|s| (s, row, llr, eta)));
+            }
+            if eta {
+                return Ok(None);
             }
             r = m;
         }
@@ -698,6 +723,17 @@ impl Worker {
                     debug_assert_eq!(n0, br.slot0 as usize);
                     debug_assert_eq!(bind.len(), n0 + br.nargs as usize);
                     let _ = n0;
+                    node = br.node;
+                }
+                Node::Eta { slot, branch } => {
+                    let br = self.rl.branches[branch as usize];
+                    let x = self.force(bind[slot as usize])?;
+                    let Some((crow, cllr, spine)) = self.const_head(x) else { break };
+                    let Some(cargs) = self.app_args(spine) else { break };
+                    if self.canon_of_row(crow) != br.canon || cargs.len() != br.nargs as usize || (cllr != br.llr && self.ll_get(cllr) != self.ll_get(br.llr)) {
+                        break;
+                    }
+                    bind.extend_from_slice(cargs);
                     node = br.node;
                 }
             }
