@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.7
+
+Pears are picked whichever way ripens first.
+
+The whole CFSG export checks again in its time, and faster: 1:12:59 and
+261.0 GiB at 64 workers on r7a.16xlarge (0.2.0: 1:25:28, 275.8 GiB; 0.2.1
+to 0.2.6 spent 20-50 min each on `j3SylOK_true` and `max3Chk_eq`).
+Kernel computations over lists and arrays are 30-40% cheaper: LRAT proof
+checks and pigeonhole certificates (exports of nitrolean's kernel-compute
+benchmark) lrat04 80.5 -> 52.9 G instructions, lrat05 382 -> 242 G and
+5.3 -> 4.9 GB, php5 23.5 -> 14.1 G; CFSG certificates McertP_Ly 325 ->
+184 G, MatCert_J4Fix 4640 -> 4497 G (M2 Pro, against the same tree
+without the rule changes). Mathlib, GRH, ERH, FLT and the Riemann
+hypothesis claim within 1% of 0.2.6 in instructions; verdicts unchanged.
+
+- Milestone 62's cut (0.2.1: a common head's arguments got half of what
+  a round of R had left) is off. Instead, in a resumed round of R,
+  comparing a common regular head's arguments races unfolding both sides
+  under doubling allowances; only the side that decided last is kept per
+  head. u52ne_f_normK keeps its 0.2.1 gain (18 -> 7 s at 4 workers), and
+  `j3SylOK_true` and `max3Chk_eq` take seconds again.
+- Derived rules split a structure's recursor (`Fin.rec`) by forcing, as
+  its rule does: a list walk is one fire per cell.
+- A rule template node reached twice is made once per fire (a leaf
+  `x + x` was two copies, exponential in the recursion's depth).
+- Iota applies a first-order rule as its body, without walking its
+  lambdas.
+- Spines hash their head in one multiply; a term reading its whole
+  environment skips the used-entries table; a one-entry environment is
+  recorded by its value's id (Mathlib w1 cycles -1.5%).
+- Workers default to physical cores, SMT siblings counted once (RH at
+  64 cores: 124 s at 64 workers, 133 s at 128).
+- `scripts/build-pgo.sh` gives the same binary for the same tree.
+
 ## 0.2.6
 
 Pears from one branch are kept together.

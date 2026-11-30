@@ -944,6 +944,16 @@ is refused, only delayed, so lazy delta's answers stay the reference's.
   roots of redone regions.
   e6SimpleCheck_eq_true (196 s; locally 69-73 s at 0.86 GB, Pestka 4.5 s)
   is regions redoing rolled-back work: milestone 63 below.
+  Prior art: Courant and Leroy, *A Lazy, Concurrent Convertibility
+  Checker* (POPL 2026, arXiv 2510.18418), race the ways of deciding a
+  conversion instead of choosing one by heuristic, as R, K and M do here
+  and A and U do inside R. They race subproblems at every node, round-robin
+  and without budgets, and any branch may answer "different"; Gruszka races
+  whole strategies under doubling budgets, only R (and here A or U, as the
+  reference would) answers "different", and the one nested race is this
+  one. Their benchmarks lose where the heuristic order is right; ours keeps
+  that order first (round 0, A's first turn) and pays for the race only
+  where it is wrong.
 - *Redone regions, closed for now (milestone 63).* e6SimpleCheck_eq_true
   takes 317 M ticks with regions against 37 M without (8 s at 3.4 GB).
   The arena sits at the threshold (4.2-4.5 M values), rollbacks are small

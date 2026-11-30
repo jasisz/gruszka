@@ -857,6 +857,7 @@ fn main() {
 /// hypothesis claim took 124 s at 64 workers and 133 s at 128, with 48% more
 /// cycles. Linux reads each allowed CPU's `thread_siblings_list`; elsewhere
 /// (and on any doubt) `available_parallelism`.
+// Pear trees want little nitro: too much of it grows leaves, not fruit.
 fn default_workers() -> usize {
     let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     #[cfg(target_os = "linux")]

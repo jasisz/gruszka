@@ -39,7 +39,7 @@ and Susz for food.
 It checks **all of mathlib** (702,040 declarations) in under nine seconds on
 eight cores, in under 3 GB. [How fast →](#how-fast)
 It has also checked whole exports of CFSG (39.7 million declarations, in
-1 h 25 min on 64 workers), the Riemann hypothesis claim and FLT.
+1 h 13 min on 64 workers), the Riemann hypothesis claim and FLT.
 [Large developments →](#large-developments)
 
 *Gruszka* is Polish for a pear. Dried pears are a classic *susz*, a pear has
@@ -225,6 +225,15 @@ reduces only its major premise. Arguments in proof positions are not
 compared once the preceding arguments agree, and an argument is never
 evaluated if its binder body does not read it.
 
+**Ways of comparing race.** When two values may be equal, there is no
+order of unfolding that is right everywhere. Gruszka runs the reference
+order first and lets other strategies take turns under doubling budgets,
+taking the first conclusive answer, and inside the reference order it races
+comparing a common head's arguments against unfolding it. Only answers the
+reference would give count, so the race changes the time taken, never the
+verdict. Courant and Leroy's concurrent convertibility checker (POPL 2026)
+races at every node; Gruszka races whole strategies.
+
 **Workers keep related declarations together.** Declarations are grouped by
 namespace, and each worker takes a contiguous part of that order so that
 related proofs meet the same session. A worker that runs out takes half of
@@ -242,18 +251,18 @@ with the PGO build:
 
 | Workers | Time | Peak memory | Instructions |
 | ---: | ---: | ---: | ---: |
-| 1 | 45 s | 1.4 GB | 381 G |
-| 4 | 15 s | 1.6 GB | 385 G |
-| 8 | 9.4 s | 1.9 GB | 388 G |
+| 1 | 45 s | 1.4 GB | 380 G |
+| 4 | 14 s | 1.6 GB | 386 G |
+| 8 | 8.2 s | 1.9 GB | 392 G |
 
 The full Fermat's Last Theorem environment (1.71 M declarations): four
-workers 4 min (239 s), 7.8 GB, 6910 G instructions; eight workers 2 min 12 s,
-9.5 GB, 6970 G. This is the whole FLT project with its dependencies, every
+workers 3 min 41 s, 9.1 GB, 7000 G instructions; eight workers 2 min 7 s,
+9.2 GB, 7150 G. This is the whole FLT project with its dependencies, every
 declaration in the build, not just the cone of the two final theorems.
 
-<!-- 0.2.5, 2026-11-28, PGO build (scripts/build-pgo.sh, Init at 1 worker), M2 Pro;
+<!-- 0.2.7, 2026-11-30, PGO build (scripts/build-pgo.sh, Init at 1 worker), M2 Pro;
      peak memory = macOS peak footprint; mathlib two runs per row
-     (w1 43.7-46.6 s, w4 14.6-15.5 s, w8 9.3-9.5 s). -->
+     (w1 45.2-47.1 s, w4 14.1-14.3 s, w8 8.2-9.0 s), load average 3-6. -->
 
 Converting the ndjson export to Susz with `susz pack` adds 1.9 s and 35 G
 instructions on all twelve cores for mathlib, and 37 s for the FLT export.
@@ -269,14 +278,16 @@ Whole exports checked on AWS (AMD EPYC 9R14). Wall time and peak memory
 
 | Development | Declarations | Workers | Wall | Peak memory |
 | :--- | ---: | ---: | ---: | ---: |
-| CFSG | 39,656,013 | 64 | 1 h 25 min | 276 GiB |
+| CFSG | 39,656,013 | 64 | 1 h 13 min | 261 GiB |
 | Riemann hypothesis claim | 1,468,418 | 32 | 2 min 3 s | 28 GiB |
 | FLT | 1,710,994 | 16 | 2 min 9 s | 26 GiB |
 
 All three are accepted. In more detail:
 
 - **CFSG** (`cfsg-5437cdc`), r7a.16xlarge (64 vCPU, 493 GB), Gruszka
-  0.2.0 (dfc2b80, PGO), 64 workers, 2026-11-24: 1:25:28, 275.8 GiB,
+  0.2.7 (PGO trained on Init and the CFSG certificate `LyOm_hh_nes_checks`),
+  64 workers, 2026-11-30: 1:12:59, 261.0 GiB, 784 T instructions, 933 T
+  cycles. Gruszka 0.2.0 (dfc2b80, PGO), 2026-11-24: 1:25:28, 275.8 GiB,
   319,930 s of CPU time (user + sys, 88.9 h), no swap. All 64 workers were
   busy until about 30 s before the end; the slowest declaration,
   `CertificateChecks.KernelSpor.SuzMcF.bound_of`, took about 943 s.
