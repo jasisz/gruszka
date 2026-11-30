@@ -997,7 +997,12 @@ delta. Delta unfolds definitions and theorems. Another theorem's proof block
 is decoded on demand at the current end of the arena. Iota handles recursor
 rules, K-like recursors (the major is replaced by the nullary constructor
 when the types agree), structure eta of the major (not for propositions),
-and Nat and String literal majors.
+and Nat and String literal majors. A rule whose right-hand side is a
+variable applied to variables and to recursor applications of variables
+(read once per rule, `rule_plan`: the canonical rules of types without
+indices) is applied as that body, the minor premise applied to the fields
+and the recursive calls, without walking the right-hand side's lambdas and
+pushing an environment for them (milestone 64).
 
 **What is not computed** follows Pestka. A call walks its function's lambdas
 as (term, environment) pairs and creates a value only for the result. For a
@@ -1154,6 +1159,37 @@ matchers and rule fires by constant.
 - *Big literal results.* A fired loop that ends in a big literal gives it
   as whnf to its first fired state only (before: to none; every state
   holding it is what `wstates_settle` avoids).
+
+With the iota plans below (Nat stop off), against 0.2.7-rc (release, M2
+Pro, a shared machine at load 1.9-5.4): lrat04 at 1 worker 80.5 -> 52.9 G,
+1922 -> 1760 MiB; lrat05 381.6 -> 241.9 G, 5334 -> 4919 MiB; php5 23.5 ->
+14.1 G, 1120 -> 870 MiB. At 4 workers McertP_Ly 325 -> 184 G (peak 4.2 ->
+4.8 GB; 4.0 GB with the Nat stop), MatCert_J4Fix 4640 -> 4497 G and 180 ->
+159 s (6.5 -> 5.3 GB), j3syl 1121 -> 1102 G, max3 81.7 -> 73.4 G, u52
+208.6 -> 206.6 G; LComm at 2 workers 45 G as before; Mathlib w8 435 ->
+434-435 G, peaks equal.
+
+Measured and left out: (1) an over-applied definition's saturated prefix
+reduced first and shared (`HAdd.hAdd α α α inst` at every `x + y`):
+-3% on lrat04 before the Nat stop, 0 after it; its prefix must stop at a
+Nat operation short of its operands, whose own whnf unfolds it (the first
+form computed `2 * 617283` by the structural `Nat.mul` and passed 2 GB).
+(2) A projection of a recursor application fused with iota and beta
+(`(rec .. l).0` takes the minor's field alone, not the pair of it and its
+`below` table): lrat04 -26% instructions and -40% peak, lrat05 3.0 GB,
+but McertP_Ly +67% (its tables are walked again and again, and the
+structure kept as the recursor application's whnf is what they share;
+fusing only the first projection of each application still +24%).
+(3) Regions: off, lrat04 takes half the instructions at +26% peak, lrat05
+41 -> 22 s at 4.4 -> 7.1 GB (with the ground machine off: from 2^26 values
+it took lrat05 to 946 M ticks); at 2^24 values lrat04 -43% at +40% peak,
+lrat05 flat; pinning at the first redo -6%; the front rules
+(`SK_REGION_FRONT`) +13..+21%. The redone work is the `brecOn` tower over
+a list's shared suffix, whose parts (motive and minor closures) are made
+again in every region. (4) The ground machine from the start: 120 MB but
+354 M steps on lrat04 (25 s), 87% of them under forcings of a term the
+machine forced before with the earlier copy alive; keying closures by
+content in its memo found 2 K more hits and no fewer steps.
 
 **Names in heavy declarations.** After a declaration has created 1 M values
 or performed 10 K unfoldings, inference and definitional equality are also

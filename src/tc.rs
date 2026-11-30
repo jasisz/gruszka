@@ -1294,6 +1294,9 @@ pub struct Worker {
     race_k: bool,
     race_m: bool,
     matchers: CMap<u32, Option<(u32, u32, u32)>, 29>,
+    /// recursor rules whose right-hand side is first order (`rule_plan`),
+    /// by (recursor row, rule)
+    rplans: FxHashMap<(u32, u32), Option<std::rc::Rc<RPlan>>>,
     /// (type, k) -> the k-th variable of that type (`open_var`); per declaration
     var_slots: CMap<u64, V, 16>,
     /// milestone 21: nodes the structural walks of this declaration spent
@@ -1565,6 +1568,8 @@ pub struct Worker {
     pub(super) rule_eta_on: bool,
     /// derivations stop at Nat operations (SK_RULE_NATSTOP=1 in knobs: on)
     pub(super) rule_natstop: bool,
+    /// recursor rules applied by plan (SK_RPLAN=0: by beta)
+    rplan_on: bool,
     rule_hot: u32,
     rule_check: bool,
     /// milestone 36: `args_refuted` on (SK_ARGS_REFUTE=0 in knobs: off)
@@ -1772,6 +1777,7 @@ impl Worker {
             race_m: !has_byte(RACE_OFF, b'm') && !(KNOBS && std::env::var("SK_RACE_M").is_ok_and(|s| s == "0")),
             ktrap: if KNOBS { std::env::var("SK_KTRAP").ok().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 },
             matchers: Default::default(),
+            rplans: Default::default(),
             var_slots: Default::default(),
             walk_wasted: 0,
             vdepth: 0,
@@ -1864,6 +1870,7 @@ impl Worker {
             rules_on: !(KNOBS && std::env::var("SK_RULES").is_ok_and(|s| s == "0")),
             rule_eta_on: !(KNOBS && std::env::var("SK_RULE_ETA").is_ok_and(|s| s == "0")),
             rule_natstop: KNOBS && std::env::var("SK_RULE_NATSTOP").is_ok_and(|s| s == "1"),
+            rplan_on: !(KNOBS && std::env::var("SK_RPLAN").is_ok_and(|s| s == "0")),
             rule_check: KNOBS && std::env::var("SK_RULE_CHECK").is_ok_and(|s| s == "1"),
             rule_hot: if KNOBS { std::env::var("SK_RULE_HOT").ok().and_then(|s| s.parse().ok()).unwrap_or(rules::RULE_HOT) } else { rules::RULE_HOT },
             loop_states: if KNOBS { std::env::var("SK_LOOP_STATES").ok().and_then(|s| s.parse().ok()).unwrap_or(2) } else { 2 },
@@ -5227,10 +5234,109 @@ impl Worker {
             args.push(elims[k]);
             k += 1;
         }
+        if self.rplan_on {
+            if let Some(plan) = self.rule_plan(row, ri as u32, pre + fields.len())
+                && plan.items.iter().all(|it| match it {
+                    RItem::Rec { row: r2, .. } => self.visible(*r2),
+                    _ => true,
+                })
+            {
+                // the rule's body made directly from the arguments: its head
+                // (a minor premise) applied to the fields and the recursive
+                // calls, the beta-reduct of the right-hand side
+                let mut xs: ArgVec = ArgVec::new();
+                for it in plan.items.iter() {
+                    match it {
+                        RItem::Arg(p) => xs.push(args[*p as usize]),
+                        RItem::Rec { row: r2, t, ps } => {
+                            let mut ys: SmallVec16 = SmallVec16::new();
+                            for &p in ps.iter() {
+                                ys.push(args[p as usize]);
+                            }
+                            let l2 = self.const_ll(*t, ls);
+                            let v = self.neu(Head::Const(*r2, l2), EMPTY, &ys)?;
+                            xs.push(v);
+                        }
+                    }
+                }
+                xs.extend_from_slice(&args[pre + fields.len()..]);
+                let h = args[plan.head as usize];
+                let r = self.apply_many(h, &xs)?;
+                return Ok(Some(self.apply_elims(r, &elims[k..])?));
+            }
+        }
         let r = self.beta(rhs, EMPTY, ls, &args)?;
         Ok(Some(self.apply_elims(r, &elims[k..])?))
     }
 
+    /// Rule `ri` of recursor `row` as a plan, when its right-hand side over
+    /// `n` lambdas (parameters, motives, minor premises, fields) is a
+    /// variable applied to variables and to recursor applications of
+    /// variables (every rule of a type without indices whose recursive
+    /// fields are not functions: the canonical rule the inductive check
+    /// verified). None: the rule is applied by beta.
+    fn rule_plan(&mut self, row: u32, ri: u32, n: usize) -> Option<std::rc::Rc<RPlan>> {
+        if let Some(p) = self.rplans.get(&(row, ri)) {
+            return p.clone();
+        }
+        let p = self.rule_plan_of(row, ri, n).map(std::rc::Rc::new);
+        self.rplans.insert((row, ri), p.clone());
+        p
+    }
+    fn rule_plan_of(&mut self, row: u32, ri: u32, n: usize) -> Option<RPlan> {
+        let CKind::Rec { rules, .. } = &self.env.consts[row as usize].kind else { return None };
+        let rhs = rules[ri as usize].2;
+        if rhs >= self.mlen || self.trng(rhs) != 0 || n > u16::MAX as usize {
+            return None;
+        }
+        let mut b = rhs;
+        for _ in 0..n {
+            if !is_lam(self.tk(b)) {
+                return None;
+            }
+            b = self.tb(b);
+        }
+        // a de Bruijn index under the n lambdas: the argument position
+        let pos = |w: &Self, t: u32| -> Option<u16> {
+            if w.tk(t) != BVAR || w.ta(t) as usize >= n {
+                return None;
+            }
+            Some((n - 1 - w.ta(t) as usize) as u16)
+        };
+        let spine = |w: &Self, t: u32| -> (u32, SmallVec16) {
+            let mut xs: SmallVec16 = SmallVec16::new();
+            let mut f = t;
+            while w.tk(f) == APP {
+                xs.push(w.tb(f));
+                f = w.ta(f);
+            }
+            xs.reverse();
+            (f, xs)
+        };
+        let (h, xs) = spine(self, b);
+        let head = pos(self, h)?;
+        let mut items: smallvec::SmallVec<[RItem; 8]> = smallvec::SmallVec::new();
+        for &x in xs.iter() {
+            if let Some(p) = pos(self, x) {
+                items.push(RItem::Arg(p));
+                continue;
+            }
+            let (f, ys) = spine(self, x);
+            if self.tk(f) != CONST || ys.is_empty() {
+                return None;
+            }
+            let r2 = self.row_of(self.ta(f));
+            if r2 == NONE || !matches!(self.consts[r2 as usize].kind, CKind::Rec { .. }) {
+                return None;
+            }
+            let mut ps: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
+            for &y in ys.iter() {
+                ps.push(pos(self, y)?);
+            }
+            items.push(RItem::Rec { row: r2, t: f, ps });
+        }
+        Some(RPlan { head, items })
+    }
 
     /// The rule recursor `row` takes on major premise `major` and the
     /// constructor's fields: the major premise brought to a constructor as
@@ -10722,6 +10828,17 @@ const UDM_MASK: usize = (1 << 14) - 1;
 /// milestone 34: slots of `lam_dm` minus one (a map grew with every checked
 /// lambda of closed body type: cedar and con-leche +1%)
 const LAM_DM_MASK: usize = (1 << 12) - 1;
+
+/// A recursor rule's right-hand side as first-order data (`rule_plan`):
+/// the head's argument position and the arguments.
+pub(crate) struct RPlan {
+    head: u16,
+    items: smallvec::SmallVec<[RItem; 8]>,
+}
+pub(crate) enum RItem {
+    Arg(u16),
+    Rec { row: u32, t: u32, ps: smallvec::SmallVec<[u16; 8]> },
+}
 
 #[cfg(feature = "cnt")]
 pub static THUNK_KINDS: [std::sync::atomic::AtomicU64; 1200] = [const { std::sync::atomic::AtomicU64::new(0) }; 1200];
