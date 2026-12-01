@@ -107,6 +107,9 @@ pub(super) struct Reg {
     /// twice of it)
     dvm: u32,
     dlb: usize,
+    /// `lit_hit_bytes` at the opening (or checkpoint): big literals found
+    /// by content count as made for the checkpoint (`reg_due`)
+    dhb: usize,
     lv: usize,
     /// milestone 63 (SK_REDO_CLASS): length of `rc_all` at the opening, the
     /// root's class, and whether it is the outermost classed region
@@ -245,6 +248,7 @@ impl Worker {
             prev: self.reg_vm,
             dvm: self.vals.len() as u32,
             dlb: self.wlit_bytes,
+            dhb: self.lit_hit_bytes,
             lv: 0,
             ram: self.rc_all.len(),
             cls: 0,
@@ -273,7 +277,7 @@ impl Worker {
     pub(super) fn reg_due(&self, r: &Reg) -> bool {
         let d = self.reg_ckdiv;
         self.vals.len() - r.dvm as usize >= (self.reg_at / d).max(self.reg_min).max(r.lv)
-            || self.wlit_bytes.saturating_sub(r.dlb) >= (self.reg_lit_at / d).max(REGION_MIN_LIT_BYTES)
+            || self.wlit_bytes.saturating_sub(r.dlb) + self.lit_hit_bytes.saturating_sub(r.dhb) >= (self.reg_lit_at / d).max(REGION_MIN_LIT_BYTES)
     }
     /// Milestone 37: the region of the same whnf call, opened again after a
     /// checkpoint (same root, cost clock and pin).
@@ -1405,6 +1409,7 @@ impl Worker {
         if let Some(g) = &mut self.reg_ckpt_new {
             g.dvm = self.vals.len() as u32;
             g.dlb = self.wlit_bytes;
+            g.dhb = self.lit_hit_bytes;
             g.lv = (g.dvm - g.vm) as usize;
         }
         if self.reg_check {

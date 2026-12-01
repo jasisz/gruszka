@@ -1392,6 +1392,9 @@ pub struct Worker {
     gen_top: u32,
     /// bytes of big Nat literals made in the session (heap of `wlits`)
     wlit_bytes: usize,
+    /// bytes of big Nat literals asked for again and found by content
+    /// (`big_map`): work a region did as much as making them (`reg_due`)
+    pub(super) lit_hit_bytes: usize,
     /// the interned level-parameter list of the current declaration, part
     /// of the key of check-mode inference results
     cur_lp: u32,
@@ -1837,6 +1840,7 @@ impl Worker {
             stash_p2_vals0: 0,
             gen_top: 1,
             wlit_bytes: 0,
+            lit_hit_bytes: 0,
             cur_lp: 0,
             reg_vm: 0,
             reg_at: if KNOBS {
@@ -3738,12 +3742,14 @@ impl Worker {
                     bk = lit_key_full(&n);
                     if let Some(&w) = self.big_map.get(&bk) {
                         if self.nat_ref(w) == Some(&n) {
+                            self.lit_hit_bytes += (n.bits() / 8) as usize;
                             return Ok(w);
                         }
                     }
                 }
                 Some(&v) => {
                     if self.nat_ref(v) == Some(&n) {
+                        self.lit_hit_bytes += (n.bits() / 8) as usize;
                         return Ok(v);
                     }
                     if self.big_share {
@@ -3756,6 +3762,7 @@ impl Worker {
                     bk = lit_key_full(&n);
                     if let Some(&w) = self.big_map.get(&bk) {
                         if self.nat_ref(w) == Some(&n) {
+                            self.lit_hit_bytes += (n.bits() / 8) as usize;
                             return Ok(w);
                         }
                     }
