@@ -545,7 +545,30 @@ fn lit_key(n: &BigUint) -> u64 {
     let len = d.len();
     let mid = n.iter_u64_digits().nth(len / 2).unwrap_or(0);
     let (a, b) = (d.next().unwrap_or(0), d.next_back().unwrap_or(0));
-    hmix(hmix(hmix(hmix(n.bits(), len as u64), a), b), mid)
+    hmix(hmix(hmix(hmix(n.bits(), len as u64), a), b), mid) & !LIT_KEY_FULL
+}
+/// `big_map`'s keys by a hash of all the digits carry this bit
+/// (`lit_key_full`); a key of `lit_key` holding NONE: numbers with that key
+/// differ, and are found by `lit_key_full` instead
+const LIT_KEY_FULL: u64 = 1 << 63;
+/// The content key of a big Nat literal by its length and all its digits
+/// (for the numbers `lit_key` does not tell apart).
+/// Four independent lanes over the digits (one dependent multiply per
+/// four digits instead of per digit: McertP_Ly's 150 000-bit registers).
+fn lit_key_full(n: &BigUint) -> u64 {
+    let mut h = [hmix(n.bits(), 0x4c4b), 0x5143, 0x2f17, 0x6a09];
+    let mut d = n.iter_u64_digits();
+    loop {
+        let Some(a) = d.next() else { break };
+        h[0] = hmix(h[0], a);
+        let Some(b) = d.next() else { break };
+        h[1] = hmix(h[1], b);
+        let Some(c) = d.next() else { break };
+        h[2] = hmix(h[2], c);
+        let Some(e) = d.next() else { break };
+        h[3] = hmix(h[3], e);
+    }
+    hmix(hmix(hmix(h[0], h[1]), h[2]), h[3]) | LIT_KEY_FULL
 }
 /// Milestone 47: Lean's bound on the Nat numerals the kernel takes in or
 /// computes (`LEAN_NAT_MAX_SIZE`, default 128 MiB, kernel v4.34 on): past
@@ -3693,22 +3716,59 @@ impl Worker {
         if small.is_none() {
             // milestone 37: one value per content, found by a hash of the
             // length and a few digits (both ends and the middle) and
-            // confirmed by comparing the contents; numbers that differ only
-            // elsewhere share a slot (the later one takes it: less sharing,
-            // never a wrong value)
-            bk = lit_key(&n);
-            if let Some(&v) = self.big_map.get(&bk) {
-                if self.nat_ref(v) == Some(&n) {
-                    return Ok(v);
+            // confirmed by comparing the contents. Numbers that differ only
+            // elsewhere took each other's slot (the later one took it):
+            // CFSG's bit-sliced words (6000-6400 bits) collided 157 K
+            // times to 26 K hits in 15 s of ch40261_j3, and a literal kept
+            // by a rollback lost its slot. A loop whose deep miss is
+            // handed up from a region (milestone 38: all but the handed-up
+            // value is given back) then made the literal again as a new
+            // value, and the state built on it again as a new value,
+            // missing the memo the handed-up work had left, and handed it
+            // up again without end (with the Nat stop, `mulW`'s rule makes
+            // such a predecessor at every fire: ~4600 s on 64 workers).
+            // Now a key two different numbers come to is marked (NONE) and
+            // both go by a hash of all their digits (`lit_key_full`): only
+            // numbers that collide pay for it (hashing every new literal
+            // took McertP_Ly +13%)
+            let sk = lit_key(&n);
+            bk = sk;
+            match self.big_map.get(&sk) {
+                Some(&v) if v == NONE => {
+                    bk = lit_key_full(&n);
+                    if let Some(&w) = self.big_map.get(&bk) {
+                        if self.nat_ref(w) == Some(&n) {
+                            return Ok(w);
+                        }
+                    }
                 }
+                Some(&v) => {
+                    if self.nat_ref(v) == Some(&n) {
+                        return Ok(v);
+                    }
+                    if self.big_share {
+                        if let Some(fo) = self.nat_ref(v).map(lit_key_full) {
+                            self.big_map.insert(fo, v);
+                            self.ulog(Undo::BigNat(fo));
+                        }
+                        self.big_map.insert(sk, NONE);
+                    }
+                    bk = lit_key_full(&n);
+                    if let Some(&w) = self.big_map.get(&bk) {
+                        if self.nat_ref(w) == Some(&n) {
+                            return Ok(w);
+                        }
+                    }
+                }
+                None => {}
             }
             // milestone 43: a literal whose memo a rollback dropped is made
             // again: the work that made it was done again
-            if !self.lit_dropped.is_empty() && self.lit_dropped.contains(&bk) {
+            if !self.lit_dropped.is_empty() && self.lit_dropped.contains(&sk) {
                 if self.lit_redo.len() >= region::LIT_KEYS_CAP {
                     self.lit_redo.clear();
                 }
-                self.lit_redo.insert(bk);
+                self.lit_redo.insert(sk);
             }
             self.wlit_bytes += (n.bits() / 8) as usize;
         }
