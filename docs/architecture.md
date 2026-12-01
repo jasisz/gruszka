@@ -1146,7 +1146,15 @@ matchers and rule fires by constant.
   (`List.length._f`: `f.0 + 1` as `Nat.add f.0 1`), which a call reduces
   further with its literals, the reference's reduct. Those variables are
   never taken by a binder (`fresh`, not `pick_var`), so no memo of a
-  session value changes.
+  session value changes. Only as the form's result: a form whose whnf
+  stopped at a Nat operation and is not headed by one (stuck under a
+  recursor on it) makes no rule, as before the stop. CFSG's
+  `CFSG.KC.F2W.mulW` goes through `Loop.strictN` over `CT.maskN w`; its
+  rule, stuck on `Nat.rec .. (maskN w)`, made `OpsMN.evalWN._f` fire its
+  states again and again (36 M fires of 15 K states in 20 s against 4.6
+  M for the whole check), and `CertificateChecks.KernelMGen.ch40261_j3`
+  ran ~4600 s on 64 workers instead of 7 s (why those re-fires grow is
+  not pinned down; the rule saves nothing there).
 - *A split slot is passed as a thunk forced to its constructor
   (`rule_arg`).* A derivation used to apply the constant to the split
   slot's constructor application itself, so a leaf could not tell the

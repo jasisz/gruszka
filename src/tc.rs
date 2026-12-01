@@ -5950,6 +5950,7 @@ impl Worker {
             let own = self.mentions_fvr(v, &|i| vs.contains(&i), &mut fuel);
             self.rl_vars_back(vs);
             if own == Some(true) {
+                self.rl_nat_stopped();
                 return Ok(None);
             }
         }

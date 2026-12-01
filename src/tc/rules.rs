@@ -116,6 +116,8 @@ pub(super) struct Rules {
     /// literals: no rule (with literals the operation is computed, not
     /// unfolded, so its reduct is not the reference's)
     nat_unfolded: bool,
+    /// the running form's whnf stopped at a Nat operation
+    nat_stopped: bool,
     /// the variables of the running derivation (its type's, then the
     /// slots'): values that mention one are the derivation's own
     vars: Vec<u32>,
@@ -168,6 +170,10 @@ impl Worker {
     }
     pub(super) fn rl_vars_back(&mut self, vs: Vec<u32>) {
         self.rl.vars = vs;
+    }
+    #[inline(always)]
+    pub(super) fn rl_nat_stopped(&mut self) {
+        self.rl.nat_stopped = true;
     }
     #[inline(always)]
     pub(super) fn rl_nat_unfolded(&mut self) {
@@ -482,11 +488,22 @@ impl Worker {
             args.push(self.rule_arg(slots, i)?);
         }
         let app = self.apply_many(f, &args)?;
+        self.rl.nat_stopped = false;
         let r = self.whnf(app)?;
         let split = if depth < MAX_SPLITS { self.rule_blocker(r, slots)? } else { None };
         // the form as a leaf: where no split is made
         macro_rules! leaf {
             () => {{
+                // a form that stopped at a Nat operation is a leaf only as
+                // that operation (the call computes it with its literals):
+                // stopped under a recursor (CFSG's `mulW`: `strictN` over
+                // `maskN w`, stuck on the operation) it is no rule, as
+                // before the stop (the stuck form saves nothing and makes
+                // the call's values otherwise: CFSG's ch40261_j3 ran ~4600
+                // s instead of 7)
+                if self.rl.nat_stopped && !self.const_head(r).is_some_and(|(row, _, _)| self.env.nat_op[row as usize] != 0) {
+                    self.rl.nat_unfolded = true;
+                }
                 let t = self.rule_tmpl_root(r, slots)?;
                 return Ok(Some(self.rule_node(Node::Leaf(t))));
             }};
