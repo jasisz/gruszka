@@ -1566,7 +1566,7 @@ pub struct Worker {
     rules_on: bool,
     /// derived rules split structures by eta (SK_RULE_ETA=0: off)
     pub(super) rule_eta_on: bool,
-    /// derivations stop at Nat operations (SK_RULE_NATSTOP=1 in knobs: on)
+    /// derivations stop at Nat operations (SK_RULE_NATSTOP=0 in knobs: off)
     pub(super) rule_natstop: bool,
     /// recursor rules applied by plan (SK_RPLAN=0: by beta)
     rplan_on: bool,
@@ -1869,7 +1869,7 @@ impl Worker {
             rl: rules::Rules::default(),
             rules_on: !(KNOBS && std::env::var("SK_RULES").is_ok_and(|s| s == "0")),
             rule_eta_on: !(KNOBS && std::env::var("SK_RULE_ETA").is_ok_and(|s| s == "0")),
-            rule_natstop: KNOBS && std::env::var("SK_RULE_NATSTOP").is_ok_and(|s| s == "1"),
+            rule_natstop: !(KNOBS && std::env::var("SK_RULE_NATSTOP").is_ok_and(|s| s == "0")),
             rplan_on: !(KNOBS && std::env::var("SK_RPLAN").is_ok_and(|s| s == "0")),
             rule_check: KNOBS && std::env::var("SK_RULE_CHECK").is_ok_and(|s| s == "1"),
             rule_hot: if KNOBS { std::env::var("SK_RULE_HOT").ok().and_then(|s| s.parse().ok()).unwrap_or(rules::RULE_HOT) } else { rules::RULE_HOT },

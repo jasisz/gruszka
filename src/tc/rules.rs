@@ -479,7 +479,7 @@ impl Worker {
         *forms += 1;
         let mut args: SmallVec16 = SmallVec16::new();
         for i in 0..arity {
-            args.push(self.rule_resolve(slots, i)?);
+            args.push(self.rule_arg(slots, i)?);
         }
         let app = self.apply_many(f, &args)?;
         let r = self.whnf(app)?;
@@ -559,11 +559,43 @@ impl Worker {
             Some((head, k, n)) => {
                 let mut vs: SmallVec16 = SmallVec16::new();
                 for j in k..k + n {
-                    vs.push(self.rule_resolve(slots, j)?);
+                    vs.push(self.rule_arg(slots, j)?);
                 }
                 self.apply_many(head, &vs)
             }
         }
+    }
+    /// The value a derivation passes for slot `i`: its variable, or, split,
+    /// a thunk forced to its constructor application (`rule_resolve`). A
+    /// call passes its argument there, and the reference reads that
+    /// argument wherever the body reads the parameter; only a value the
+    /// body makes again from the fields is the constructor application.
+    /// The thunk keeps the two apart in the leaf: the parameter is the
+    /// slot (the call's argument), the constructor application the body
+    /// made is made again from the fields (CFSG's `mulF`: `strictN` hands
+    /// its continuation `Nat.succ n`, from which the rows are built; with
+    /// the argument there, a call on an equal matrix made otherwise found
+    /// none of them).
+    fn rule_arg(&mut self, slots: &[Slot], i: usize) -> R<V> {
+        if slots[i].split.is_none() {
+            return Ok(slots[i].var);
+        }
+        let c = self.rule_resolve(slots, i)?;
+        let bv0 = self.rule_bv0();
+        if bv0 == NONE {
+            return Ok(c);
+        }
+        let env = self.push_env(c, EMPTY);
+        let t = self.intern(Val::Thunk { term: bv0, env, ls: LL_EMPTY })?;
+        if self.memo_at(t).whnf == NONE {
+            self.memo_w(t).whnf = c;
+        }
+        Ok(t)
+    }
+    /// A term of MAIN that is the variable 0 (None: no such term)
+    fn rule_bv0(&self) -> u32 {
+        static BV0: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *BV0.get_or_init(|| (0..self.mlen).find(|&t| { let n = self.node(t); n.kind == BVAR && n.a == 0 && n.rng == 1 }).unwrap_or(NONE))
     }
 
     /// The unsplit slot whose variable is the major premise a recursor in
@@ -629,7 +661,7 @@ impl Worker {
         for i in 0..slots.len() {
             cx.insert(slots[i].var, i as u32);
             if slots[i].split.is_some() {
-                let v = self.rule_resolve(slots, i)?;
+                let v = self.rule_arg(slots, i)?;
                 cx.insert(v, i as u32);
             }
         }

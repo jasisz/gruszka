@@ -1138,27 +1138,32 @@ matchers and rule fires by constant.
   unfolds as before. `List.get._f` takes the list, the `Fin` and the index
   literal in one fire per cell, where it fired on the list and then took
   `Fin.rec` and `Nat.casesOn` itself.
-- *Derivations may stop at Nat operations (off; `SK_RULE_NATSTOP=1` in
-  knobs).* A derivation that comes to a Nat operation the kernel computes
-  on literals makes no rule (with literals the operation is computed, not
-  unfolded). With the knob, applied to values that mention the
-  derivation's own variables, the operation ends the form instead: the leaf
-  is that application (`List.length._f`: `f.0 + 1` as `Nat.add f.0 1`),
-  which a call reduces further with its literals, the reference's reduct.
-  Those variables are never taken by a binder (`fresh`, not `pick_var`), so
-  no memo of a session value changes. It takes lrat04 52.9 -> 44.6 G,
-  lrat05 242 -> 214 G (4.9 -> 4.3 GB), php5 14.1 -> 11.8 G, McertP_Ly
-  184 -> 171 G, but CFSG's MatCert_J4Fix 4497 -> 5251 G (+17%): the rule
-  of `CFSG.KC.M1F2.mulF` (leaf `Nat.lor row (Nat.rec .. k)`) makes its
-  rows' `vmF` run 1.5 times as often as the unfolding does (1.33 M against
-  0.90 M calls, as many `mulF` calls). Not a memo the fired states miss
-  (memoizing every fired state's result, or keeping the fired leaf as the
-  state's unfolding: no change), not regions nor the ground machine (the
-  gap stays with either off), not the leaf closures' environments (made as
-  pushes where the derivation's were: no change); not understood, so off.
-  A retirement latch (a rule ending in big literals in most of its fires
-  dropped for the worker's run) recovered MatCert, but with fixed counts
-  and a history-dependent one-way switch.
+- *Derivations stop at Nat operations (`SK_RULE_NATSTOP=0` in knobs:
+  off).* A derivation that comes to a Nat operation the kernel computes on
+  literals made no rule (with literals the operation is computed, not
+  unfolded). Applied to values that mention the derivation's own variables,
+  the operation ends the form instead: the leaf is that application
+  (`List.length._f`: `f.0 + 1` as `Nat.add f.0 1`), which a call reduces
+  further with its literals, the reference's reduct. Those variables are
+  never taken by a binder (`fresh`, not `pick_var`), so no memo of a
+  session value changes.
+- *A split slot is passed as a thunk forced to its constructor
+  (`rule_arg`).* A derivation used to apply the constant to the split
+  slot's constructor application itself, so a leaf could not tell the
+  parameter (where the reference holds the call's argument) from a
+  constructor application the body made again from the fields (where it
+  holds that new value), and both became the slot: the call's argument.
+  CFSG's `CFSG.KC.M1F2.mulF` hands its matrices through `Loop.strictN`,
+  whose continuation takes `Nat.succ n`; its rows `vmF .. A ..` were made
+  with the argument (`Nat.rec .. 0`, a different value at every call)
+  where the unfolding makes them with `Nat.succ n`, so a call on an equal
+  matrix found none of the rows computed before (MatCert_J4Fix +17%
+  instructions with the Nat stop, which was off in 0.2.7 for that). Now
+  the derivation passes a thunk (of MAIN's variable-0 term over the
+  constructor application, its whnf memo set): the parameter's
+  occurrences are that thunk and become the slot, the body's
+  constructor application is made again from the fields at a fire, as
+  the reference makes it.
 - *A template node reached twice is made once per fire (`Tn::Share`).* The
   template is a graph (`rule_tmpl` keeps one node per value), but the leaf
   was made as a tree: a node under two parents became two values, each
@@ -1178,6 +1183,13 @@ Pro, a shared machine at load 1.9-5.4): lrat04 at 1 worker 80.5 -> 52.9 G,
 159 s (6.5 -> 5.3 GB), j3syl 1121 -> 1102 G, max3 81.7 -> 73.4 G, u52
 208.6 -> 206.6 G; LComm at 2 workers 45 G as before; Mathlib w8 435 ->
 434-435 G, peaks equal.
+
+With the Nat stop on and split slots passed as thunks, against 0.2.7
+(release, M2 Pro, load 2.5-5.4): lrat04 52.7 -> 45.0 G, 1752 -> 1631 MiB;
+lrat05 241.4 -> 216.3 G, 4919 -> 4320 MiB; php5 14.0 -> 11.9 G, 868 -> 650
+MiB; LComm w2 45.2 -> 38.6 G; at 4 workers McertP_Ly 184.4 -> 173.3 G
+(4254 -> 3498 MiB), MatCert_J4Fix 4498.8 -> 4490.8 G, j3syl 1102.7 ->
+1096.7 G, max3 73.1 -> 72.1 G, u52 flat; Mathlib w8 434.2 -> 433.6 G.
 
 Measured and left out: (1) an over-applied definition's saturated prefix
 reduced first and shared (`HAdd.hAdd α α α inst` at every `x + y`):
