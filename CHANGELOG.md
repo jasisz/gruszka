@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.8
+
+45 GiB less pear.
+
+The whole CFSG export checks in 1:14:05 with 64 workers on r7a.16xlarge,
+peaking at 216.0 GiB. 0.2.7 took 1:12:59 and 261.0 GiB. 0.2.8 executes
+843 T instructions and 924 T cycles (0.2.7: 784 T, 933 T). Every
+declaration finishes by 4380 s; the slowest takes about 11 s.
+
+On M2 Pro, against 0.2.7, checks that benefit from derived rules use fewer
+instructions: lrat04 52.9 -> 45.4 G, lrat05 241.4 -> 217.7 G, php5 14.0 ->
+12.0 G, CFSG's LComm certificates 45.3 -> 38.6 G, ch40261_j3 72.7 -> 58.9 G
+and KernelMGen 150.2 -> 137.2 G. lrat05 also uses 4920 -> 4324 MiB, and
+LComm 767 -> 516 MiB. McertP_Ly uses 183.8 -> 187.8 G instructions, but
+takes 13.1 -> 12.4 s and 3987 -> 3303 MiB. MatCert_J4Fix is +0.4% in
+instructions. Mathlib, FLT, ERH and the Riemann hypothesis claim are within
+0.1% in instructions; GRH is within 0.2%. Verdicts are unchanged.
+
+- Derived rules may now stop at a Nat operation over their own variables.
+  0.2.7 left this off because a split parameter looked the same as a
+  constructor application rebuilt by the rule body, making MatCert_J4Fix
+  17% more expensive. The parameter is now passed as a thunk forced to its
+  constructor, so the two cases remain distinct.
+- A Nat operation is a leaf of a derived rule only when it heads the form.
+  Stopping at one under a recursor saved no work and repeatedly fired the
+  caller's states. In an earlier candidate, this made ch40261_j3 take about
+  4600 s of the full CFSG run.
+- Big Nat literals are indexed by a key sampled from their limbs. If two
+  sampled keys collide, both literals are now kept under hashes of all
+  their limbs. CFSG's 6000-bit numbers collided, and rebuilding the evicted
+  literals cost ch40261_j3 most of its time.
+- Region checkpoints now count the bytes of big literals found again, not
+  only new literals. Regions therefore take checkpoints as often as before;
+  ch40261_j3 at 1 worker peaks at 456 MiB instead of 568 MiB.
+
 ## 0.2.7
 
 Pears are picked whichever way ripens first.

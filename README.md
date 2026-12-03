@@ -39,7 +39,7 @@ and Susz for food.
 It checks **all of mathlib** (702,040 declarations) in under nine seconds on
 eight cores, in under 3 GB. [How fast →](#how-fast)
 It has also checked whole exports of CFSG (39.7 million declarations, in
-1 h 13 min on 64 workers), the Riemann hypothesis claim and FLT.
+1 h 14 min on 64 workers), the Riemann hypothesis claim and FLT.
 [Large developments →](#large-developments)
 
 *Gruszka* is Polish for a pear. Dried pears are a classic *susz*, a pear has
@@ -246,74 +246,73 @@ checking process and every soundness measure.
 
 To nie są gruszki na wierzbie.
 
-All of mathlib (702,040 declarations), on an M2 Pro, from the Susz file,
-with the PGO build:
+These measurements check complete Susz exports with Gruszka 0.2.7 on an
+Apple M2 Pro:
 
-| Workers | Time | Peak memory | Instructions |
-| ---: | ---: | ---: | ---: |
-| 1 | 45 s | 1.4 GB | 380 G |
-| 4 | 14 s | 1.6 GB | 386 G |
-| 8 | 8.2 s | 1.9 GB | 392 G |
+| Development | Declarations | Workers | Wall | Peak memory | Instructions |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| mathlib | 702,040 | 1 | 45 s | 1.4 GB | 380 G |
+| mathlib | 702,040 | 4 | 14 s | 1.6 GB | 386 G |
+| mathlib | 702,040 | 8 | 8.2 s | 1.9 GB | 392 G |
+| FLT | 1.71 M | 4 | 3 min 41 s | 9.1 GB | 7000 G |
+| FLT | 1.71 M | 8 | 2 min 7 s | 9.2 GB | 7150 G |
 
-The full Fermat's Last Theorem environment (1.71 M declarations): four
-workers 3 min 41 s, 9.1 GB, 7000 G instructions; eight workers 2 min 7 s,
-9.2 GB, 7150 G. This is the whole FLT project with its dependencies, every
-declaration in the build, not just the cone of the two final theorems.
+The FLT export contains the whole project and all its dependencies, not
+only the cone of the two final theorems. Gruszka 0.2.8 is within 0.1% of
+0.2.7 in instructions on both mathlib and FLT; the table does not report
+0.2.8 time or memory measurements.
 
-<!-- 0.2.7, 2026-11-30, PGO build (scripts/build-pgo.sh, Init at 1 worker), M2 Pro;
-     peak memory = macOS peak footprint; mathlib two runs per row
-     (w1 45.2-47.1 s, w4 14.1-14.3 s, w8 8.2-9.0 s), load average 3-6. -->
+Setup: 2026-11-30, PGO build from `scripts/build-pgo.sh`, trained on Init at
+1 worker. Peak memory is the macOS peak footprint, which counts compressed
+pages and is not directly comparable with Linux maximum resident set size.
 
-Converting the ndjson export to Susz with `susz pack` adds 1.9 s and 35 G
-instructions on all twelve cores for mathlib, and 37 s for the FLT export.
+<!-- Mathlib used two runs per row: w1 45.2-47.1 s, w4 14.1-14.3 s,
+     w8 8.2-9.0 s; load average 3-6. -->
 
-On the [Lean Kernel Arena](https://arena.lean-lang.org)'s x86 runner, with
-the conversion included and four workers, mathlib takes 22.9 s, 2.07 GB
-and 464 G instructions (0.2.5, 2026-11-28).
+- Packing mathlib from ndjson with `susz pack` on all twelve cores adds
+  1.9 s and 35 G instructions. Packing the FLT export adds 37 s.
+- On the [Lean Kernel Arena](https://arena.lean-lang.org) x86 runner,
+  mathlib takes 22.9 s, 2.07 GB and 464 G instructions with packing
+  included and 4 workers (Gruszka 0.2.5, 2026-11-28).
 
 ## Large developments
 
-Whole exports checked on AWS (AMD EPYC 9R14). Wall time and peak memory
-(maximum resident set size) are from GNU `time -v`.
+| Development | Declarations | Gruszka | Workers | Wall | Peak memory | Result |
+| :--- | ---: | :--- | ---: | ---: | ---: | :--- |
+| CFSG | 39,656,013 | 0.2.8 | 64 | 1:14:05 | 216.0 GiB | Accepted |
+| Riemann hypothesis claim | 1,468,418 | 0.1.1 | 32 | 2:03 | 27.9 GiB | Accepted |
+| FLT | 1,710,994 | 090b7f9 | 16 | 2 min 9 s | 26 GiB | Accepted |
 
-| Development | Declarations | Workers | Wall | Peak memory |
-| :--- | ---: | ---: | ---: | ---: |
-| CFSG | 39,656,013 | 64 | 1 h 13 min | 261 GiB |
-| Riemann hypothesis claim | 1,468,418 | 32 | 2 min 3 s | 28 GiB |
-| FLT | 1,710,994 | 16 | 2 min 9 s | 26 GiB |
+These are whole exports checked on AWS AMD EPYC 9R14 machines. Wall time
+and maximum resident set size come from GNU `time -v`; AWS builds used
+`-C target-cpu=native`.
 
-All three are accepted. In more detail:
+Run details:
 
-- **CFSG** (`cfsg-5437cdc`), r7a.16xlarge (64 vCPU, 493 GB), Gruszka
-  0.2.7 (PGO trained on Init and the CFSG certificate `LyOm_hh_nes_checks`),
-  64 workers, 2026-11-30: 1:12:59, 261.0 GiB, 784 T instructions, 933 T
-  cycles. Gruszka 0.2.0 (dfc2b80, PGO), 2026-11-24: 1:25:28, 275.8 GiB,
-  319,930 s of CPU time (user + sys, 88.9 h), no swap. All 64 workers were
-  busy until about 30 s before the end; the slowest declaration,
-  `CertificateChecks.KernelSpor.SuzMcF.bound_of`, took about 943 s.
-  Gruszka 0.1.1 (PGO) on r7a.8xlarge (32 vCPU), 32 workers: 3:11:28,
-  183.7 GiB, 362,793 s of CPU time. So 0.2.0 used 12% less CPU time and
-  was 2.24× faster on twice the workers, but its peak memory was 50%
-  higher: each worker keeps its own arenas. The 0.1.2 source without
-  `src/nat.rs` (9eeff7b, PGO) took 3:07:25 and 168.7 GiB on r7a.8xlarge,
-  2026-11-21. The classification theorem uses the axioms `propext`,
-  `Quot.sound` and `Classical.choice` (`susz axioms`); `sorryAx` is not
-  used.
-- **Riemann hypothesis claim**, MIT export (`5ea74b91…`), r7a.16xlarge
-  (64 vCPU), Gruszka 0.1.1 (PGO), 2026-11-21: 2:03, 27.9 GiB. An export
-  made by olean-export 0.7.0 from independently built oleans, with the same
-  kernel digest (`susz digest --kernel`), took 3:13 and 26.1 GiB with
-  Gruszka 0.1.2 from crates.io (no PGO), and 3:32 and 25.6 GiB with the
-  same Gruszka built with glibc malloc instead of mimalloc
-  (`--no-default-features`), 2026-11-22.
-- **FLT**, whole environment, c7a.metal-48xl with 16 pinned cores,
-  Gruszka 090b7f9 (PGO), 2026-11-16: median of three runs made while other
-  kernels ran on the machine's other cores. Converting the ndjson export
+- **CFSG:** export `cfsg-5437cdc`, r7a.16xlarge (64 vCPU, 493 GB),
+  2026-12-03. The PGO build was trained on Init and
+  `LyOm_hh_nes_checks`. It executed 843 T instructions and 924 T cycles;
+  every declaration finished by 4380 s, and the slowest took about 11 s.
+- **Riemann hypothesis claim:** MIT export `5ea74b91…`, r7a.16xlarge
+  (64 vCPU), PGO build, 2026-11-21.
+- **FLT:** whole environment, c7a.metal-48xl with 16 pinned cores, PGO
+  build, 2026-11-16. The result is the median of three runs made while
+  other kernels used the machine's other cores. Packing the ndjson export
   with `susz pack` on 16 threads took a further 16 s.
 
-By number of workers (Gruszka 0.1.1 for RH, on r7a.16xlarge up to 64
-workers and r7a.48xlarge above; 090b7f9 for FLT, workers pinned to as many
-cores, the rest of the machine idle):
+The CFSG classification theorem uses `propext`, `Quot.sound` and
+`Classical.choice`; `susz axioms` reports no use of `sorryAx`.
+
+For comparison, CFSG on Gruszka 0.2.7 took 1:12:59 and 261.0 GiB on
+2026-11-30, executing 784 T instructions and 933 T cycles. Earlier
+released CFSG results are recorded in [CHANGELOG.md](CHANGELOG.md).
+
+### Worker scaling
+
+These runs use Gruszka 0.1.1 for RH and 090b7f9 for FLT. RH ran on
+r7a.16xlarge through 64 workers and r7a.48xlarge above 64. FLT workers
+were pinned to the same number of cores, with the rest of the machine
+idle.
 
 | Workers | RH wall | RH speed-up | RH memory | FLT wall | FLT speed-up | FLT memory |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -326,26 +325,13 @@ cores, the rest of the machine idle):
 | 128 | 1:44 | 4.3× | 39 GiB | | | |
 | 192 | 1:38 | 4.6× | 43 GiB | | | |
 
-At 96 and more workers the FLT build declined ("the worker's block arena
-is full"); an unreleased build of 2026-11-17 checked FLT at 96 to 192
-workers in under a minute.
+At 96 workers and above, that FLT build declined with "the worker's block
+arena is full." An unreleased build from 2026-11-17 checked FLT at 96 to
+192 workers in under a minute.
 
-On a laptop (Apple M2 Pro, 32 GB), Gruszka 0.1.1 without PGO, 8 workers,
-with other work running, 2026-11-23:
-
-| Development | Wall | Peak memory footprint |
-| :--- | ---: | ---: |
-| Mathlib | 11.7 s | 2.4 GiB |
-| FLT | 3 min 9 s | 11.2 GiB |
-
-macOS reports the peak memory footprint, which counts compressed pages;
-it is not directly comparable with the resident set sizes above.
-
-The AWS builds used `-C target-cpu=native`; PGO means
-`scripts/build-pgo.sh` trained on Init. The CFSG, RH (MIT) and FLT Susz
-files are in the Hugging Face dataset
-[jasisz/susz](https://huggingface.co/datasets/jasisz/susz) under
-`susz-0.1/`; `gruszka FILE N` with N workers repeats a run.
+The CFSG, MIT RH and FLT Susz files are in the
+[jasisz/susz](https://huggingface.co/datasets/jasisz/susz) dataset under
+`susz-0.1/`. Run `gruszka FILE N` to repeat a check with N workers.
 
 ## Working on Gruszka
 
