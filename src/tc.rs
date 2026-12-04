@@ -1276,6 +1276,13 @@ pub struct Worker {
     /// the side that decided the last such race under each head (by row):
     /// true for the arguments
     rr_rows: FxHashMap<u32, bool>,
+    /// per pair of heads (`race_heads`), in this declaration: the ticks
+    /// the last round of K or M lost, the tick it ended at, and the rounds
+    /// they lost since they last won a race of the pair (`race_wait`)
+    race_debt: FxHashMap<u64, (u64, u32, u32)>,
+    /// what a lost tick is owed at, in quarters (knobs SK_DEBT_Q; 0: no
+    /// debt, the race as before)
+    race_debt_q: u64,
     /// the pair of the race whose round of R runs (K compares its
     /// arguments; R races only the arguments of the pairs it comes to)
     race_pair: (V, V),
@@ -1770,6 +1777,8 @@ impl Worker {
             rr_level: u32::MAX,
             rr_memo: Default::default(),
             rr_rows: Default::default(),
+            race_debt: Default::default(),
+            race_debt_q: if KNOBS { std::env::var("SK_DEBT_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(4) } else { 4 },
             race_pair: (NONE, NONE),
             deep_races: Default::default(),
             stack_base: &x as *const u8 as usize,
@@ -8688,6 +8697,16 @@ impl Worker {
     /// one race R and M spend at most twice the winner's ticks each, K
     /// four times, plus B0; nested races multiply that bound by level, and
     /// the stop of the outermost round still bounds them all.
+    ///
+    /// Rounds of K and M a race lost are owed by its pair of heads
+    /// (`race_wait`): until the worker has worked as much since (doubled for
+    /// each round they lost on the pair since their last win there) the
+    /// pair's races are R's alone, in one round rather than R's doubling
+    /// ones. On CFSG's max3 they lost 920 races of `andB` trees against
+    /// `Max3S.balF._f`, nested in each other: 72 G instructions where R
+    /// alone takes 8 G. The winner is almost a function of the pair of
+    /// heads (no race against it on CFSG, 5 % on Mathlib), and a pair K or
+    /// M wins is not owed anything.
     fn lazy_delta(&mut self, a: V, b: V) -> R<Result<bool, (V, V)>> {
         let mut st = (a, b, self.ticks);
         // inside an attempt whose stop is nearer than round 0's budget the
@@ -8727,8 +8746,20 @@ impl Worker {
         let mut allow = (self.race_b0 / 16).max(1);
         let mut k_last = 0u64;
         let nested = self.attempting();
+        let heads = self.race_heads(a, b);
         while k_on || m_on || self.n_live() {
             budget = budget.saturating_mul(2).min(RACE_MAX);
+            let wait = self.race_wait(heads);
+            let km_due = wait == 0;
+            if !km_due && !self.n_live() {
+                // K and M owe this pair: R alone until they are due (one
+                // round, not rounds of R's doubling); in a nested race this
+                // round was their only one
+                if nested {
+                    break;
+                }
+                budget = budget.max(wait.min(RACE_MAX as u64) as u32);
+            }
             // a race inside another attempt has one round of K and M past
             // round 0, then R goes on under the enclosing stop (with N's
             // rounds while the machine may take its pair): doubling K and
@@ -8747,7 +8778,7 @@ impl Worker {
             if KNOBS && std::env::var("SK_RACE_TRACE").is_ok() {
                 eprintln!("RACE round budget {budget} k {k_on} m {m_on} allow {allow} ticks {} vals {} : {} =?= {}", self.ticks, self.vals.len(), self.vshow(a, 3), self.vshow(b, 3));
             }
-            if k_on {
+            if k_on && km_due {
                 if STATS { self.stats.race[8] += k_last; }
                 let t0 = self.ticks;
                 self.att_deep_ended = false;
@@ -8755,6 +8786,7 @@ impl Worker {
                     Some(true) => {
                         if STATS { self.stats.race[2] += 1; }
                         self.att_won(Att::RaceK);
+                        self.race_debt.remove(&heads);
                         return Ok(Ok(true));
                     }
                     Some(false) => {
@@ -8764,14 +8796,16 @@ impl Worker {
                     None => k_on = !self.take_deep_ended(),
                 }
                 k_last = self.ticks.wrapping_sub(t0) as u64;
+                self.race_owe(heads, k_last);
             }
-            if m_on {
+            if m_on && km_due {
                 let t0 = self.ticks;
                 self.att_deep_ended = false;
                 match self.race_round(Att::RaceM, budget, a, |s| s.race_m(a, b, &mut allow))? {
                     Some(true) => {
                         if STATS { self.stats.race[3] += 1; }
                         self.att_won(Att::RaceM);
+                        self.race_debt.remove(&heads);
                         return Ok(Ok(true));
                     }
                     Some(false) => {
@@ -8783,6 +8817,7 @@ impl Worker {
                         m_on = !self.take_deep_ended();
                     }
                 }
+                self.race_owe(heads, self.ticks.wrapping_sub(t0) as u64);
             }
             // N: R's pair, a closed computation against data, by the
             // ground machine; its `different` is the kernel's own on the
@@ -8825,6 +8860,44 @@ impl Worker {
         if STATS { self.stats.race[5] += 1; }
         let (x, y, _) = st;
         self.lazy_delta_r(x, y, &mut st)
+    }
+
+    /// The pair of heads a race's debt is kept by: the constants at the
+    /// heads of both sides (by canonical row, in either order; another
+    /// head counts as one more kind).
+    fn race_heads(&self, a: V, b: V) -> u64 {
+        let h = |s: &Self, v: V| s.const_head(v).map_or(u32::MAX, |(r, _, _)| s.canon_of_row(r));
+        let (x, y) = (h(self, a), h(self, b));
+        if x < y { (x as u64) << 32 | y as u64 } else { (y as u64) << 32 | x as u64 }
+    }
+    /// A round of K or M that decided nothing (or found its strategy out):
+    /// its ticks are owed by the pair of heads from now, and one more
+    /// round of theirs lost on it.
+    #[inline]
+    fn race_owe(&mut self, heads: u64, ticks: u64) {
+        if self.race_debt_q != 0 {
+            let t = self.ticks;
+            let e = self.race_debt.entry(heads).or_insert((0, t, 0));
+            *e = (ticks * self.race_debt_q / 4, t, (e.2 + 1).min(40));
+        }
+    }
+    /// How many ticks K and M still wait before they take a round of this
+    /// pair (0: now). Their last lost round is owed by work: every tick of
+    /// the worker since it ended counts (any race's, or none: Pestka's
+    /// ProbesPaidByWork), and each round they lost on the pair since they
+    /// last won one of its races doubles what is owed. So on a pair K and
+    /// M never win (CFSG's max3: `andB` trees against `Max3S.balF._f`, 920
+    /// races, R's in all) their rounds cost a vanishing share of the
+    /// declaration, and on a pair they win the first win clears the debt.
+    #[inline]
+    fn race_wait(&mut self, heads: u64) -> u64 {
+        match self.race_debt.get(&heads) {
+            None => 0,
+            Some(&(d, t, n)) => {
+                let d = d.saturating_mul(1u64 << n.saturating_sub(1));
+                d.saturating_sub(self.ticks.wrapping_sub(t) as u64)
+            }
+        }
     }
 
     /// The race of `a` and `b` went too deep: compared by the reference
@@ -10635,6 +10708,7 @@ impl Worker {
         self.deep_races.clear();
         self.rr_memo.clear();
         self.rr_rows.clear();
+        self.race_debt.clear();
         let (first, _) = self.env.decl_rows[d as usize];
         // quotient, inductive groups, unsafe and partial declarations run in
         // the scratch arena (see STATUS.md, milestone 10)
