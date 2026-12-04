@@ -1051,6 +1051,10 @@ pub struct Stats {
     /// a turn, A false in a turn, A to its end without a budget (U known
     /// false or a side at the race's whole room)
     pub rrace: [u64; 7],
+    /// the race's debts (`race_owe`): rounds K and M sat out, wins of K or
+    /// M on a pair that owed, the most rounds lost on a pair, debts cut by
+    /// the declaration's work, debts kept
+    pub debt: [u64; 5],
     /// milestone 53: rules derived, derivations without a rule, fires,
     /// fires whose guards found no branch
     pub rules: [u64; 4],
@@ -1201,6 +1205,13 @@ pub struct Worker {
     wide_blk: FxHashMap<u32, Option<SmallVec16>>,
     /// `ticks` when the declaration started
     decl_ticks0: u32,
+    /// the worker's work as a 64-bit count of ticks (`work`): `ticks` folded
+    /// in at every slow tick (at most TICK_STACK apart, so the difference
+    /// never wraps), `work_t` the tick it was folded at
+    work_hi: u64,
+    work_t: u32,
+    /// `work()` when the declaration started
+    decl_work0: u64,
     block_roots: CMap<u32, Option<u32>, 26>,
     vmap: CMap<(u64, u64), V, 0>,
     env_map: CMap<u64, u32, 1>,
@@ -1276,13 +1287,21 @@ pub struct Worker {
     /// the side that decided the last such race under each head (by row):
     /// true for the arguments
     rr_rows: FxHashMap<u32, bool>,
-    /// per pair of heads (`race_heads`), in this declaration: the ticks
-    /// the last round of K or M lost, the tick it ended at, and the rounds
-    /// they lost since they last won a race of the pair (`race_wait`)
-    race_debt: FxHashMap<u64, (u64, u32, u32)>,
+    /// per pair of heads (`race_heads`), in this declaration: the work K
+    /// and M wait for, the work (`work`) their last lost round ended at,
+    /// and the rounds they lost since they last won a race of the pair
+    /// (`race_owe`, `race_wait`). At most one entry per lost round, each
+    /// past round 0's budget: bounded by the declaration's work / B0.
+    race_debt: FxHashMap<u64, (u64, u64, u32)>,
     /// what a lost tick is owed at, in quarters (knobs SK_DEBT_Q; 0: no
     /// debt, the race as before)
     race_debt_q: u64,
+    /// the cap of a debt, in quarters of the declaration's work so far
+    /// (knobs SK_DEBT_CAP_Q)
+    race_debt_cap_q: u64,
+    /// knobs SK_DEBT_PRE (stress): every pair of heads starts its first
+    /// race as if K and M had lost this many rounds on it
+    race_debt_pre: u32,
     /// the pair of the race whose round of R runs (K compares its
     /// arguments; R races only the arguments of the pairs it comes to)
     race_pair: (V, V),
@@ -1740,6 +1759,9 @@ impl Worker {
             wide_main: FxHashMap::default(),
             wide_blk: FxHashMap::default(),
             decl_ticks0: 0,
+            work_hi: 0,
+            work_t: 0,
+            decl_work0: 0,
             block_roots: Default::default(),
             vmap: Default::default(),
             env_map: Default::default(),
@@ -1779,6 +1801,8 @@ impl Worker {
             rr_rows: Default::default(),
             race_debt: Default::default(),
             race_debt_q: if KNOBS { std::env::var("SK_DEBT_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(4) } else { 4 },
+            race_debt_pre: if KNOBS { std::env::var("SK_DEBT_PRE").ok().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 },
+            race_debt_cap_q: if KNOBS { std::env::var("SK_DEBT_CAP_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(4) } else { 4 },
             race_pair: (NONE, NONE),
             deep_races: Default::default(),
             stack_base: &x as *const u8 as usize,
@@ -2321,6 +2345,7 @@ impl Worker {
         self.kb_tele = NONE;
         self.kb_env = NONE;
         self.decl_ticks0 = self.ticks;
+        self.decl_work0 = self.work();
         #[cfg(debug_assertions)]
         self.vstack.clear();
         self.cur_decl = d;
@@ -2492,6 +2517,11 @@ impl Worker {
 
 
 
+    /// The worker's ticks so far, not wrapping (`work_hi`).
+    #[inline]
+    fn work(&self) -> u64 {
+        self.work_hi + self.ticks.wrapping_sub(self.work_t) as u64
+    }
     #[inline(always)]
     pub fn tick(&mut self) -> R<()> {
         self.ticks = self.ticks.wrapping_add(1);
@@ -2506,6 +2536,8 @@ impl Worker {
     #[cold]
     #[inline(never)]
     fn tick_slow(&mut self) -> R<()> {
+        self.work_hi = self.work();
+        self.work_t = self.ticks;
         // milestone 27: the stack measured every TICK_STACK ticks, not at
         // every tick: each recursive step ticks, so at most TICK_STACK
         // frames are pushed between two checks, far inside the 64 MiB
@@ -8699,14 +8731,16 @@ impl Worker {
     /// the stop of the outermost round still bounds them all.
     ///
     /// Rounds of K and M a race lost are owed by its pair of heads
-    /// (`race_wait`): until the worker has worked as much since (doubled for
-    /// each round they lost on the pair since their last win there) the
+    /// (`race_owe`, `race_wait`): until the worker has worked as much since
+    /// (doubled for each round they lost on the pair since their last win
+    /// there, but never more than the declaration's work so far) the
     /// pair's races are R's alone, in one round rather than R's doubling
     /// ones. On CFSG's max3 they lost 920 races of `andB` trees against
     /// `Max3S.balF._f`, nested in each other: 72 G instructions where R
     /// alone takes 8 G. The winner is almost a function of the pair of
     /// heads (no race against it on CFSG, 5 % on Mathlib), and a pair K or
-    /// M wins is not owed anything.
+    /// M wins is not owed anything. Where it is not, the cap bounds the
+    /// loss: K and M are back once the declaration's work has doubled.
     fn lazy_delta(&mut self, a: V, b: V) -> R<Result<bool, (V, V)>> {
         let mut st = (a, b, self.ticks);
         // inside an attempt whose stop is nearer than round 0's budget the
@@ -8747,10 +8781,17 @@ impl Worker {
         let mut k_last = 0u64;
         let nested = self.attempting();
         let heads = self.race_heads(a, b);
+        if KNOBS && self.race_debt_pre != 0 && let Some(h) = heads {
+            if !self.race_debt.contains_key(&h) {
+                self.race_debt.insert(h, (0, self.work(), self.race_debt_pre - 1));
+                self.race_owe(h, self.race_b0 as u64);
+            }
+        }
         while k_on || m_on || self.n_live() {
             budget = budget.saturating_mul(2).min(RACE_MAX);
-            let wait = self.race_wait(heads);
+            let wait = heads.map_or(0, |h| self.race_wait(h));
             let km_due = wait == 0;
+            if STATS && !km_due { self.stats.debt[0] += 1; }
             if !km_due && !self.n_live() {
                 // K and M owe this pair: R alone until they are due (one
                 // round, not rounds of R's doubling); in a nested race this
@@ -8778,6 +8819,8 @@ impl Worker {
             if KNOBS && std::env::var("SK_RACE_TRACE").is_ok() {
                 eprintln!("RACE round budget {budget} k {k_on} m {m_on} allow {allow} ticks {} vals {} : {} =?= {}", self.ticks, self.vals.len(), self.vshow(a, 3), self.vshow(b, 3));
             }
+            // the ticks K and M spent in this round, owed as one lost round
+            let mut lost = None;
             if k_on && km_due {
                 if STATS { self.stats.race[8] += k_last; }
                 let t0 = self.ticks;
@@ -8786,7 +8829,9 @@ impl Worker {
                     Some(true) => {
                         if STATS { self.stats.race[2] += 1; }
                         self.att_won(Att::RaceK);
-                        self.race_debt.remove(&heads);
+                        if let Some(h) = heads {
+                            if self.race_debt.remove(&h).is_some() && STATS { self.stats.debt[1] += 1; }
+                        }
                         return Ok(Ok(true));
                     }
                     Some(false) => {
@@ -8796,7 +8841,7 @@ impl Worker {
                     None => k_on = !self.take_deep_ended(),
                 }
                 k_last = self.ticks.wrapping_sub(t0) as u64;
-                self.race_owe(heads, k_last);
+                lost = Some(k_last);
             }
             if m_on && km_due {
                 let t0 = self.ticks;
@@ -8805,7 +8850,9 @@ impl Worker {
                     Some(true) => {
                         if STATS { self.stats.race[3] += 1; }
                         self.att_won(Att::RaceM);
-                        self.race_debt.remove(&heads);
+                        if let Some(h) = heads {
+                            if self.race_debt.remove(&h).is_some() && STATS { self.stats.debt[1] += 1; }
+                        }
                         return Ok(Ok(true));
                     }
                     Some(false) => {
@@ -8817,7 +8864,10 @@ impl Worker {
                         m_on = !self.take_deep_ended();
                     }
                 }
-                self.race_owe(heads, self.ticks.wrapping_sub(t0) as u64);
+                lost = Some(lost.unwrap_or(0) + self.ticks.wrapping_sub(t0) as u64);
+            }
+            if let (Some(h), Some(l)) = (heads, lost) {
+                self.race_owe(h, l);
             }
             // N: R's pair, a closed computation against data, by the
             // ground machine; its `different` is the kernel's own on the
@@ -8863,40 +8913,48 @@ impl Worker {
     }
 
     /// The pair of heads a race's debt is kept by: the constants at the
-    /// heads of both sides (by canonical row, in either order; another
-    /// head counts as one more kind).
-    fn race_heads(&self, a: V, b: V) -> u64 {
-        let h = |s: &Self, v: V| s.const_head(v).map_or(u32::MAX, |(r, _, _)| s.canon_of_row(r));
-        let (x, y) = (h(self, a), h(self, b));
-        if x < y { (x as u64) << 32 | y as u64 } else { (y as u64) << 32 | x as u64 }
+    /// heads of both sides (by canonical row, in either order). A side
+    /// without a constant head keeps no debt: its races are as before.
+    fn race_heads(&self, a: V, b: V) -> Option<u64> {
+        let x = self.canon_of_row(self.const_head(a)?.0);
+        let y = self.canon_of_row(self.const_head(b)?.0);
+        Some(if x < y { (x as u64) << 32 | y as u64 } else { (y as u64) << 32 | x as u64 })
     }
-    /// A round of K or M that decided nothing (or found its strategy out):
-    /// its ticks are owed by the pair of heads from now, and one more
-    /// round of theirs lost on it.
-    #[inline]
+    /// A round of K and M that decided nothing (or found their strategies
+    /// out), `ticks` theirs together: one more round lost on the pair of
+    /// heads. What they owe doubles with each such round since their last
+    /// win on the pair, but never past the declaration's work so far: so
+    /// on a pair they never win (CFSG's max3: `andB` trees against
+    /// `Max3S.balF._f`, 920 races, R's in all) their rounds cost a
+    /// vanishing share of the declaration, and on one where they win later
+    /// R runs alone at most as long as the declaration has run.
+    #[inline(never)]
     fn race_owe(&mut self, heads: u64, ticks: u64) {
-        if self.race_debt_q != 0 {
-            let t = self.ticks;
-            let e = self.race_debt.entry(heads).or_insert((0, t, 0));
-            *e = (ticks * self.race_debt_q / 4, t, (e.2 + 1).min(40));
+        if self.race_debt_q == 0 {
+            return;
+        }
+        let w = self.work();
+        let cap = (w - self.decl_work0).saturating_mul(self.race_debt_cap_q) / 4;
+        let e = self.race_debt.entry(heads).or_insert((0, w, 0));
+        let n = e.2.saturating_add(1);
+        let base = ticks.saturating_mul(self.race_debt_q) / 4;
+        let sh = n - 1;
+        let owed = if base == 0 { 0 } else if sh < 64 && base <= u64::MAX >> sh { base << sh } else { u64::MAX };
+        *e = (owed.min(cap), w, n);
+        if STATS {
+            self.stats.debt[2] = self.stats.debt[2].max(n as u64);
+            self.stats.debt[3] += (owed > cap) as u64;
+            self.stats.debt[4] += 1;
         }
     }
-    /// How many ticks K and M still wait before they take a round of this
-    /// pair (0: now). Their last lost round is owed by work: every tick of
-    /// the worker since it ended counts (any race's, or none: Pestka's
-    /// ProbesPaidByWork), and each round they lost on the pair since they
-    /// last won one of its races doubles what is owed. So on a pair K and
-    /// M never win (CFSG's max3: `andB` trees against `Max3S.balF._f`, 920
-    /// races, R's in all) their rounds cost a vanishing share of the
-    /// declaration, and on a pair they win the first win clears the debt.
+    /// How much work K and M still wait for before they take a round of
+    /// this pair (0: now): every tick of the worker since their last lost
+    /// round counts (any race's, or none: Pestka's ProbesPaidByWork).
     #[inline]
-    fn race_wait(&mut self, heads: u64) -> u64 {
+    fn race_wait(&self, heads: u64) -> u64 {
         match self.race_debt.get(&heads) {
             None => 0,
-            Some(&(d, t, n)) => {
-                let d = d.saturating_mul(1u64 << n.saturating_sub(1));
-                d.saturating_sub(self.ticks.wrapping_sub(t) as u64)
-            }
+            Some(&(d, t, _)) => d.saturating_sub(self.work() - t),
         }
     }
 
