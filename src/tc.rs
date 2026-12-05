@@ -1302,6 +1302,10 @@ pub struct Worker {
     /// knobs SK_DEBT_PRE (stress): every pair of heads starts its first
     /// race as if K and M had lost this many rounds on it
     race_debt_pre: u32,
+    /// knobs SK_DEBT_MODE (as built 0: debts kept and paid by nested
+    /// races only; 1: also owed by races at the top, paid by nested ones;
+    /// 2: kept and paid by every race, 5c49b4f's way)
+    race_debt_mode: u32,
     /// the pair of the race whose round of R runs (K compares its
     /// arguments; R races only the arguments of the pairs it comes to)
     race_pair: (V, V),
@@ -1801,6 +1805,7 @@ impl Worker {
             rr_rows: Default::default(),
             race_debt: Default::default(),
             race_debt_q: if KNOBS { std::env::var("SK_DEBT_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(4) } else { 4 },
+            race_debt_mode: if KNOBS { std::env::var("SK_DEBT_MODE").ok().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 },
             race_debt_pre: if KNOBS { std::env::var("SK_DEBT_PRE").ok().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 },
             race_debt_cap_q: if KNOBS { std::env::var("SK_DEBT_CAP_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(4) } else { 4 },
             race_pair: (NONE, NONE),
@@ -8730,16 +8735,20 @@ impl Worker {
     /// four times, plus B0; nested races multiply that bound by level, and
     /// the stop of the outermost round still bounds them all.
     ///
-    /// Rounds of K and M a race lost are owed by its pair of heads
+    /// Rounds of K and M a nested race lost are owed by its pair of heads
     /// (`race_owe`, `race_wait`): until the worker has worked as much since
     /// (doubled for each round they lost on the pair since their last win
     /// there, but never more than the declaration's work so far) the
-    /// pair's races are R's alone, in one round rather than R's doubling
-    /// ones. On CFSG's max3 they lost 920 races of `andB` trees against
-    /// `Max3S.balF._f`, nested in each other: 72 G instructions where R
-    /// alone takes 8 G. The winner is almost a function of the pair of
-    /// heads (no race against it on CFSG, 5 % on Mathlib), and a pair K or
-    /// M wins is not owed anything. Where it is not, the cap bounds the
+    /// pair's nested races are R's alone, under the enclosing stop. A race
+    /// at the top of a comparison neither owes nor waits: there a lost
+    /// round costs once, nested it is paid again in every round of the
+    /// races around it (and K or M winning later on the pair, as on CFSG's
+    /// top100, is worth more than a round saved). On CFSG's max3 they lost
+    /// 920 races of `andB` trees against `Max3S.balF._f`, nested in each
+    /// other: 72 G instructions where R alone takes 8 G. The winner is
+    /// almost a function of the pair of heads (no race against it on CFSG,
+    /// 5 % on Mathlib), and a pair K or M wins is not owed anything. Where
+    /// it is not, the cap bounds the
     /// loss: K and M are back once the declaration's work has doubled.
     fn lazy_delta(&mut self, a: V, b: V) -> R<Result<bool, (V, V)>> {
         let mut st = (a, b, self.ticks);
@@ -8780,7 +8789,11 @@ impl Worker {
         let mut allow = (self.race_b0 / 16).max(1);
         let mut k_last = 0u64;
         let nested = self.attempting();
-        let heads = self.race_heads(a, b);
+        // debts are kept by nested races only (`race_owe`): a race at the
+        // top of a comparison runs K and M as before
+        let mode = if KNOBS { self.race_debt_mode } else { 0 };
+        let heads = if nested || mode != 0 { self.race_heads(a, b) } else { None };
+        let owes_only = !nested && mode == 1;
         if KNOBS && self.race_debt_pre != 0 && let Some(h) = heads {
             if !self.race_debt.contains_key(&h) {
                 self.race_debt.insert(h, (0, self.work(), self.race_debt_pre - 1));
@@ -8789,7 +8802,7 @@ impl Worker {
         }
         while k_on || m_on || self.n_live() {
             budget = budget.saturating_mul(2).min(RACE_MAX);
-            let wait = heads.map_or(0, |h| self.race_wait(h));
+            let wait = if owes_only { 0 } else { heads.map_or(0, |h| self.race_wait(h)) };
             let km_due = wait == 0;
             if STATS && !km_due { self.stats.debt[0] += 1; }
             if !km_due && !self.n_live() {
