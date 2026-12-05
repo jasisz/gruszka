@@ -774,9 +774,9 @@ fn main() {
                         let r = w.stats.race;
                         eprintln!("RACE worker {wi}: opened {} rounds {} won K {} M {} N {} R {} R-past {} out K {} M {} N undecided {} ticks repeated {} values given back {}", r[0], r[1], r[2], r[3], r[10], r[4], r[5], r[6], r[7], r[11], r[8], r[9]);
                     }
-                    if tc::STATS && w.stats.debt[4] > 0 {
+                    if tc::STATS && w.stats.debt[4] + w.stats.debt[5] > 0 {
                         let d = w.stats.debt;
-                        eprintln!("DEBT worker {wi}: owed {} cut {} most lost {} sat out {} won after owing {}", d[4], d[3], d[2], d[0], d[1]);
+                        eprintln!("DEBT worker {wi}: owed {} cut {} most lost {} sat out {} won after owing {} retried {}", d[4], d[3], d[2], d[0], d[1], d[5]);
                     }
                     if tc::STATS && w.stats.rrace.iter().any(|&x| x > 0) {
                         let r = w.stats.rrace;
