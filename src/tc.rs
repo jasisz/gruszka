@@ -10796,7 +10796,14 @@ impl Worker {
 
     pub fn check_decl(&mut self, d: u32) -> R<()> {
         self.debt_off = false;
-        let r = self.check_decl_once(d);
+        #[allow(unused_mut)]
+        let mut r = self.check_decl_once(d);
+        // knobs SK_DEBT_FORCE_DECLINE (test): a declaration with a sit-out
+        // declines on its first try, so its second try is exercised
+        #[cfg(feature = "knobs")]
+        if self.debt_sat && r.is_ok() && std::env::var("SK_DEBT_FORCE_DECLINE").is_ok() {
+            r = decline("forced (SK_DEBT_FORCE_DECLINE)");
+        }
         // a decline after K and M sat out a nested race for a debt: tried
         // again without debts, so a debt never turns a verdict the race
         // reached before into a decline (a stack, table or hand-up limit
