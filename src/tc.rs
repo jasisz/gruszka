@@ -496,6 +496,11 @@ const PF_HOLE: bool = true;
 /// the largest budget of a round of the race, and of a turn in milestone
 /// 62's race of arguments against unfolding
 const RACE_MAX: u32 = 1 << 30;
+/// What a nested race's lost tick is owed at, and the cap of a debt in the
+/// declaration's work so far, both in quarters (`race_owe`; knobs
+/// SK_DEBT_Q, SK_DEBT_CAP_Q)
+const RACE_DEBT_Q: u64 = 4;
+const RACE_DEBT_CAP_Q: u64 = 4;
 const RACE_B0: u32 = env_u32(option_env!("GRUSZKA_B0"), 4096);
 /// Races open inside other attempts too, under the nearest stop, when it
 /// leaves round 0 its whole budget. One level only (GRUSZKA_RACE_ONE, a
@@ -1053,8 +1058,9 @@ pub struct Stats {
     pub rrace: [u64; 7],
     /// the race's debts (`race_owe`): rounds K and M sat out, wins of K or
     /// M on a pair that owed, the most rounds lost on a pair, debts cut by
-    /// the declaration's work, debts kept
-    pub debt: [u64; 5],
+    /// the declaration's work, debts kept, declarations tried again
+    /// without debts after a decline
+    pub debt: [u64; 6],
     /// milestone 53: rules derived, derivations without a rule, fires,
     /// fires whose guards found no branch
     pub rules: [u64; 4],
@@ -1293,19 +1299,20 @@ pub struct Worker {
     /// (`race_owe`, `race_wait`). At most one entry per lost round, each
     /// past round 0's budget: bounded by the declaration's work / B0.
     race_debt: FxHashMap<u64, (u64, u64, u32)>,
-    /// what a lost tick is owed at, in quarters (knobs SK_DEBT_Q; 0: no
-    /// debt, the race as before)
+    /// RACE_DEBT_Q (knobs SK_DEBT_Q; 0: no debt, the race as before)
     race_debt_q: u64,
-    /// the cap of a debt, in quarters of the declaration's work so far
-    /// (knobs SK_DEBT_CAP_Q)
+    /// RACE_DEBT_CAP_Q (knobs SK_DEBT_CAP_Q)
     race_debt_cap_q: u64,
-    /// knobs SK_DEBT_PRE (stress): every pair of heads starts its first
-    /// race as if K and M had lost this many rounds on it
-    race_debt_pre: u32,
-    /// knobs SK_DEBT_MODE (as built 0: debts kept and paid by nested
-    /// races only; 1: also owed by races at the top, paid by nested ones;
-    /// 2: kept and paid by every race, 5c49b4f's way)
-    race_debt_mode: u32,
+    /// K and M sat out a nested race for a debt in this declaration
+    /// (`check_decl`: a decline is then tried again without debts)
+    debt_sat: bool,
+    /// debts off for this declaration (its second try, `check_decl`)
+    debt_off: bool,
+    /// knobs (stress): SK_DEBT_PRE, every pair of heads starts its first
+    /// nested race as if K and M had lost this many rounds on it;
+    /// SK_NEST_KM_OFF, nested races without K and M at all
+    #[cfg(feature = "knobs")]
+    race_knobs: (u32, bool),
     /// the pair of the race whose round of R runs (K compares its
     /// arguments; R races only the arguments of the pairs it comes to)
     race_pair: (V, V),
@@ -1804,10 +1811,15 @@ impl Worker {
             rr_memo: Default::default(),
             rr_rows: Default::default(),
             race_debt: Default::default(),
-            race_debt_q: if KNOBS { std::env::var("SK_DEBT_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(4) } else { 4 },
-            race_debt_mode: if KNOBS { std::env::var("SK_DEBT_MODE").ok().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 },
-            race_debt_pre: if KNOBS { std::env::var("SK_DEBT_PRE").ok().and_then(|s| s.parse().ok()).unwrap_or(0) } else { 0 },
-            race_debt_cap_q: if KNOBS { std::env::var("SK_DEBT_CAP_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(4) } else { 4 },
+            race_debt_q: if KNOBS { std::env::var("SK_DEBT_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(RACE_DEBT_Q) } else { RACE_DEBT_Q },
+            race_debt_cap_q: if KNOBS { std::env::var("SK_DEBT_CAP_Q").ok().and_then(|s| s.parse().ok()).unwrap_or(RACE_DEBT_CAP_Q) } else { RACE_DEBT_CAP_Q },
+            debt_sat: false,
+            debt_off: false,
+            #[cfg(feature = "knobs")]
+            race_knobs: (
+                std::env::var("SK_DEBT_PRE").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+                std::env::var("SK_NEST_KM_OFF").is_ok(),
+            ),
             race_pair: (NONE, NONE),
             deep_races: Default::default(),
             stack_base: &x as *const u8 as usize,
@@ -8747,9 +8759,13 @@ impl Worker {
     /// 920 races of `andB` trees against `Max3S.balF._f`, nested in each
     /// other: 72 G instructions where R alone takes 8 G. The winner is
     /// almost a function of the pair of heads (no race against it on CFSG,
-    /// 5 % on Mathlib), and a pair K or M wins is not owed anything. Where
-    /// it is not, the cap bounds the
-    /// loss: K and M are back once the declaration's work has doubled.
+    /// 5 % on Mathlib), and a nested win of K or M clears the pair's debt
+    /// (a win at the top does not: the top keeps no debts). The cap only
+    /// bounds how long the pair waits: K and M are eligible again once the
+    /// declaration's work has doubled since the loss; an occurrence they
+    /// sat out stays R's, and nothing bounds what R alone costs there
+    /// beyond the enclosing stop. A declaration declined after a sit-out is
+    /// tried again without debts (`check_decl`).
     fn lazy_delta(&mut self, a: V, b: V) -> R<Result<bool, (V, V)>> {
         let mut st = (a, b, self.ticks);
         // inside an attempt whose stop is nearer than round 0's budget the
@@ -8791,28 +8807,31 @@ impl Worker {
         let nested = self.attempting();
         // debts are kept by nested races only (`race_owe`): a race at the
         // top of a comparison runs K and M as before
-        let mode = if KNOBS { self.race_debt_mode } else { 0 };
-        let heads = if nested || mode != 0 { self.race_heads(a, b) } else { None };
-        let owes_only = !nested && mode == 1;
-        if KNOBS && self.race_debt_pre != 0 && let Some(h) = heads {
-            if !self.race_debt.contains_key(&h) {
-                self.race_debt.insert(h, (0, self.work(), self.race_debt_pre - 1));
-                self.race_owe(h, self.race_b0 as u64);
+        let heads = if nested && !self.debt_off { self.race_heads(a, b) } else { None };
+        #[cfg(feature = "knobs")]
+        if nested {
+            if self.race_knobs.1 {
+                k_on = false;
+                m_on = false;
+            }
+            if self.race_knobs.0 != 0 && let Some(h) = heads {
+                if !self.race_debt.contains_key(&h) {
+                    self.race_debt.insert(h, (0, self.work(), self.race_knobs.0 - 1));
+                    self.race_owe(h, self.race_b0 as u64);
+                }
             }
         }
         while k_on || m_on || self.n_live() {
             budget = budget.saturating_mul(2).min(RACE_MAX);
-            let wait = if owes_only { 0 } else { heads.map_or(0, |h| self.race_wait(h)) };
-            let km_due = wait == 0;
-            if STATS && !km_due { self.stats.debt[0] += 1; }
-            if !km_due && !self.n_live() {
-                // K and M owe this pair: R alone until they are due (one
-                // round, not rounds of R's doubling); in a nested race this
-                // round was their only one
-                if nested {
+            let km_due = heads.is_none_or(|h| self.race_wait(h) == 0);
+            if !km_due {
+                if STATS { self.stats.debt[0] += 1; }
+                self.debt_sat = true;
+                // K and M owe this pair: R alone under the enclosing stop
+                // (with N's rounds while the machine may take its pair)
+                if !self.n_live() {
                     break;
                 }
-                budget = budget.max(wait.min(RACE_MAX as u64) as u32);
             }
             // a race inside another attempt has one round of K and M past
             // round 0, then R goes on under the enclosing stop (with N's
@@ -8939,8 +8958,9 @@ impl Worker {
     /// win on the pair, but never past the declaration's work so far: so
     /// on a pair they never win (CFSG's max3: `andB` trees against
     /// `Max3S.balF._f`, 920 races, R's in all) their rounds cost a
-    /// vanishing share of the declaration, and on one where they win later
-    /// R runs alone at most as long as the declaration has run.
+    /// vanishing share of the declaration, and on one where they would win
+    /// later they wait at most as much work as the declaration had done at
+    /// the loss (occurrences in that wait are R's alone).
     #[inline(never)]
     fn race_owe(&mut self, heads: u64, ticks: u64) {
         if self.race_debt_q == 0 {
@@ -10775,11 +10795,35 @@ impl Worker {
     }
 
     pub fn check_decl(&mut self, d: u32) -> R<()> {
+        self.debt_off = false;
+        let r = self.check_decl_once(d);
+        // a decline after K and M sat out a nested race for a debt: tried
+        // again without debts, so a debt never turns a verdict the race
+        // reached before into a decline (a stack, table or hand-up limit
+        // met by R alone)
+        if self.debt_sat && matches!(r, Err(Stop::Decline)) {
+            if STATS { self.stats.debt[5] += 1; }
+            self.debt_off = true;
+            let r = self.check_decl_once(d);
+            self.debt_off = false;
+            return r;
+        }
+        r
+    }
+
+    fn check_decl_once(&mut self, d: u32) -> R<()> {
         self.reset(d);
         self.deep_races.clear();
         self.rr_memo.clear();
         self.rr_rows.clear();
-        self.race_debt.clear();
+        // a map grown past the per-declaration room (KEEP_BYTES) is not
+        // kept for the next declaration
+        if self.race_debt.capacity() * 24 > keep_bytes() {
+            self.race_debt = Default::default();
+        } else {
+            self.race_debt.clear();
+        }
+        self.debt_sat = false;
         let (first, _) = self.env.decl_rows[d as usize];
         // quotient, inductive groups, unsafe and partial declarations run in
         // the scratch arena (see STATUS.md, milestone 10)
