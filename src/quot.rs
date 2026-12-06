@@ -88,9 +88,9 @@ impl Worker {
                 // means, not a definition or axiom under its name (Quot as
                 // `fun α r => PUnit` made `Quot.ind` prove 0 = 1)
                 let kind_ok = match (path.len(), path.first().copied(), path.get(1).copied()) {
-                    (1, Some("Quot"), _) => matches!(self.env.consts[row as usize].kind, CKind::Quot { kind: 0 }),
-                    (2, Some("Quot"), Some("mk")) => matches!(self.env.consts[row as usize].kind, CKind::Quot { kind: 1 }),
-                    (1, Some("Eq"), _) => matches!(self.env.consts[row as usize].kind, CKind::Induct { .. }),
+                    (1, Some("Quot"), _) => matches!(self.ci(row).kind, CKind::Quot { kind: 0 }),
+                    (2, Some("Quot"), Some("mk")) => matches!(self.ci(row).kind, CKind::Quot { kind: 1 }),
+                    (1, Some("Eq"), _) => matches!(self.ci(row).kind, CKind::Induct { .. }),
                     _ => false,
                 };
                 if !kind_ok {
@@ -106,7 +106,7 @@ impl Worker {
 
     pub fn check_quot(&mut self, row: u32) -> R<()> {
         let env = self.env;
-        let c = &env.consts[row as usize];
+        let c = &self.ci(row);
         let CKind::Quot { kind } = c.kind else { unreachable!() };
         self.setup_decl(row, 0);
         let params: Vec<u32> = c.lparams.iter().map(|&n| env.canon(n)).collect();
@@ -116,7 +116,9 @@ impl Worker {
         if eq == NONE || !self.visible(eq) {
             return reject("quotient: Eq is not declared before");
         }
-        let eqc = &env.consts[eq as usize];
+        // Kompot: Eq found by name, not from a held term
+        self.tr.builtin(eq);
+        let eqc = &self.ci(eq);
         let CKind::Induct { ctors, .. } = &eqc.kind else { return reject("quotient: Eq is not an inductive type") };
         if eqc.lparams.len() != 1 || ctors.len() != 1 {
             return reject("quotient: Eq has an unexpected shape");
@@ -127,12 +129,12 @@ impl Worker {
             return reject("quotient: Eq has an unexpected type");
         }
         let refl = env.row(ctors[0]);
-        if refl == NONE || env.consts[refl as usize].lparams.len() != 1 {
+        if refl == NONE || self.ci(refl).lparams.len() != 1 {
             return reject("quotient: Eq.refl has an unexpected shape");
         }
-        let refl_params = [env.canon(env.consts[refl as usize].lparams[0])];
+        let refl_params = [env.canon(self.ci(refl).lparams[0])];
         let refl_ty = pi(P::Sort(Lp::Param(0)), pi(b(0), apps(P::Const(&["Eq"], U), vec![b(1), b(0), b(0)])));
-        if !self.matches(env.consts[refl as usize].ty, &refl_ty, &refl_params) {
+        if !self.matches(self.ci(refl).ty, &refl_ty, &refl_params) {
             return reject("quotient: Eq.refl has an unexpected type");
         }
         let quot = || P::Const(&["Quot"], U);

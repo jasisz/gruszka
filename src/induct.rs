@@ -561,7 +561,7 @@ impl Worker {
         if jrow == NONE || !self.visible(jrow) || ind.canon.contains(&self.canon_of_row(jrow)) {
             return Ok(None);
         }
-        let CKind::Induct { nparams: jnp, .. } = &self.env.consts[jrow as usize].kind else { return Ok(None) };
+        let CKind::Induct { nparams: jnp, .. } = &self.ci(jrow).kind else { return Ok(None) };
         let jnp = *jnp as usize;
         if args.len() < jnp {
             return Ok(None);
@@ -601,7 +601,7 @@ impl Worker {
         if ind.canon.contains(&self.canon_of_row(r)) {
             return Ok(None);
         }
-        let CKind::Induct { nparams: jnp, .. } = &self.env.consts[r as usize].kind else { return Ok(None) };
+        let CKind::Induct { nparams: jnp, .. } = &self.ci(r).kind else { return Ok(None) };
         let jnp = *jnp as usize;
         if sp.len() < jnp {
             return Ok(None);
@@ -1018,7 +1018,7 @@ impl Worker {
     /// (as the type was checked).
     fn open_params_val(&mut self, ind: &Ind, j: usize, row: u32) -> R<V> {
         let ls = self.ls_for(ind, j, row);
-        let mut v = self.eval(self.env.consts[row as usize].ty, EMPTY, ls)?;
+        let mut v = self.eval(self.ci(row).ty, EMPTY, ls)?;
         for &p in &ind.types[j].pargs.clone() {
             let w = self.whnf(v)?;
             if !self.is_pi_val(w) {
@@ -1033,7 +1033,7 @@ impl Worker {
     /// parameter arguments. Returns (rest of the term, env, ls).
     fn open_params(&mut self, ind: &Ind, j: usize, row: u32) -> R<(u32, u32, u32)> {
         let ls = self.ls_for(ind, j, row);
-        let mut t = self.env.consts[row as usize].ty;
+        let mut t = self.ci(row).ty;
         let mut e = EMPTY;
         for &p in &ind.types[j].pargs.clone() {
             if !is_pi(self.tk(t)) {
@@ -1079,7 +1079,7 @@ impl Worker {
         if !args.is_empty() && self.tk(f) == CONST {
             let jrow = self.env.row(self.ta(f));
             if jrow != NONE && self.visible(jrow) && !ind.canon.contains(&self.canon_of_row(jrow)) {
-                if let CKind::Induct { nparams: jnp, all: jall, .. } = &self.env.consts[jrow as usize].kind {
+                if let CKind::Induct { nparams: jnp, all: jall, .. } = &self.ci(jrow).kind {
                     let jnp = *jnp as usize;
                     let jall = jall.clone();
                     if args.len() >= jnp {
@@ -1148,7 +1148,7 @@ impl Worker {
                 if self.uses_var(a, d) {
                     return reject(format!(
                         "invalid nested inductive datatype '{}', nested inductive datatypes parameters cannot contain local variables",
-                        self.env.name_str(self.env.consts[jrow as usize].name)
+                        self.env.name_str(self.env.consts.name(jrow))
                     ));
                 }
             }
@@ -1188,7 +1188,7 @@ impl Worker {
             if mrow == NONE || !self.visible(mrow) {
                 return reject("invalid nested inductive datatype, ill-formed declaration");
             }
-            let CKind::Induct { nparams, nindices, ctors, .. } = &self.env.consts[mrow as usize].kind else {
+            let CKind::Induct { nparams, nindices, ctors, .. } = &self.ci(mrow).kind else {
                 return reject("invalid nested inductive datatype, ill-formed declaration");
             };
             if *nparams as usize != ds.len() {
@@ -1221,13 +1221,13 @@ impl Worker {
         let env = self.env;
         let (first, n) = env.decl_rows[d as usize];
         let rows: Vec<u32> = (first..first + n).collect();
-        let types: Vec<u32> = rows.iter().copied().filter(|&r| env.consts[r as usize].group == 0).collect();
-        let ctors: Vec<u32> = rows.iter().copied().filter(|&r| env.consts[r as usize].group == 1).collect();
-        let recs: Vec<u32> = rows.iter().copied().filter(|&r| env.consts[r as usize].group == 2).collect();
+        let types: Vec<u32> = rows.iter().copied().filter(|&r| self.env.consts.group(r) == 0).collect();
+        let ctors: Vec<u32> = rows.iter().copied().filter(|&r| self.env.consts.group(r) == 1).collect();
+        let recs: Vec<u32> = rows.iter().copied().filter(|&r| self.env.consts.group(r) == 2).collect();
         if types.is_empty() {
             return reject("inductive declaration without types");
         }
-        let t0 = &env.consts[types[0] as usize];
+        let t0 = &self.ci(types[0]);
         let CKind::Induct { nparams: np, unsafe_, .. } = t0.kind else { unreachable!() };
         self.setup_decl(types[0], if unsafe_ { 1 } else { 0 });
         let lparams: Vec<u32> = t0.lparams.iter().map(|&x| env.canon(x)).collect();
@@ -1241,7 +1241,7 @@ impl Worker {
         let mut ctor_order: Vec<u32> = Vec::new();
         let mut nnested_claim = Vec::new();
         for &r in &types {
-            let c = &env.consts[r as usize];
+            let c = &self.ci(r);
             let CKind::Induct { nparams, nindices, all, ctors: cs, nnested, unsafe_: u2, .. } = &c.kind else {
                 unreachable!()
             };
@@ -1255,7 +1255,7 @@ impl Worker {
             nidx.push(*nindices);
             for &cn in cs.iter() {
                 let cr = env.row(cn);
-                if cr == NONE || env.consts[cr as usize].decl != d || env.consts[cr as usize].group != 1 {
+                if cr == NONE || self.env.consts.decl(cr) != d || self.env.consts.group(cr) != 1 {
                     return reject("inductive type lists a constructor that is not in its declaration");
                 }
                 if ctor_order.contains(&cr) {
@@ -1269,11 +1269,11 @@ impl Worker {
         }
         let mut tinfos = Vec::new();
         for (ti, &r) in types.iter().enumerate() {
-            let CKind::Induct { ctors: cs, .. } = &env.consts[r as usize].kind else { unreachable!() };
+            let CKind::Induct { ctors: cs, .. } = &self.ci(r).kind else { unreachable!() };
             let mut crows = Vec::new();
             for (ci, &cn) in cs.iter().enumerate() {
                 let cr = env.row(cn);
-                let c = &env.consts[cr as usize];
+                let c = &self.ci(cr);
                 let CKind::Ctor { induct, cidx, nparams, unsafe_: u2, .. } = c.kind else { unreachable!() };
                 if env.canon(induct) != canon[ti] || cidx as usize != ci || nparams != np || u2 != unsafe_ || !same_lp(c) {
                     return reject("constructor facts (inductive, index, parameters, universes, safety) are wrong");
@@ -1299,7 +1299,7 @@ impl Worker {
         let impred = tflags.as_ref().map(|f| f[0].is_impredicative);
         let mut param_tys: Vec<V> = Vec::new();
         for (j, &r) in types.iter().enumerate() {
-            let ty = env.consts[r as usize].ty;
+            let ty = self.ci(r).ty;
             self.check_type(ty)?;
             // milestone 24s: Lean's elim_nested_inductive takes the first
             // type's parameters syntactically (get_params: a Pi binder each,
@@ -1380,7 +1380,7 @@ impl Worker {
         // ---- constructor types (the block's types visible now)
         self.self_vis = 1;
         for &cr in &ctor_order {
-            self.check_type(env.consts[cr as usize].ty)?;
+            self.check_type(self.ci(cr).ty)?;
         }
 
         // ---- nested occurrences: auxiliary types, until none is new
@@ -1440,9 +1440,9 @@ impl Worker {
         for ti in 0..ind.types.len() {
             let aux = ind.types[ti].aux;
             for c in ind.types[ti].ctors.clone() {
-                let cname = env.consts[c as usize].name;
+                let cname = self.env.consts.name(c);
                 let ls = self.ls_for(&ind, ti, c);
-                let mut t = env.consts[c as usize].ty;
+                let mut t = self.ci(c).ty;
                 let mut e = EMPTY;
                 let mut i = 0u32;
                 let npj = ind.types[ti].pargs.len() as u32;
@@ -1513,7 +1513,7 @@ impl Worker {
                     if !self.valid_ind_app_term(&ind, t, i, ti, e)? {
                         return reject(format!("invalid return type for constructor {}", env.name_str(cname)));
                     }
-                    let CKind::Ctor { nfields, .. } = env.consts[c as usize].kind else { unreachable!() };
+                    let CKind::Ctor { nfields, .. } = self.ci(c).kind else { unreachable!() };
                     if i - np != nfields {
                         return reject(format!("wrong number of fields for constructor {}", env.name_str(cname)));
                     }
@@ -1521,7 +1521,7 @@ impl Worker {
             }
         }
         for &r in &types {
-            let CKind::Induct { is_rec: ir, is_reflexive: rf, .. } = env.consts[r as usize].kind else { unreachable!() };
+            let CKind::Induct { is_rec: ir, is_reflexive: rf, .. } = self.ci(r).kind else { unreachable!() };
             if ir != is_rec || rf.is_some_and(|rf| rf != is_reflexive) {
                 return reject("isRec / isReflexive do not match the declaration");
             }
@@ -1590,7 +1590,7 @@ impl Worker {
             if nt != 1 || !self.lv.zeroish(ind.result) || cs.len() != 1 {
                 return reject("Type is incorrectly marked as K-like");
             }
-            if !matches!(self.env.consts[cs[0] as usize].kind, CKind::Ctor { nfields: 0, .. }) {
+            if !matches!(self.ci(cs[0]).kind, CKind::Ctor { nfields: 0, .. }) {
                 return reject("Type is incorrectly marked as K-like");
             }
         }
@@ -1625,7 +1625,7 @@ impl Worker {
             return Ok(false);
         }
         let cr = ctors[0];
-        let mut t = self.env.consts[cr as usize].ty;
+        let mut t = self.ci(cr).ty;
         let mut e = EMPTY;
         let mut i = 0u32;
         let mut to_check = Vec::new();
@@ -1705,7 +1705,7 @@ impl Worker {
         };
         if k_target && ind.fl.is_none() {
             let cs = &ind.types[0].ctors;
-            k_target = cs.len() == 1 && matches!(env.consts[cs[0] as usize].kind, CKind::Ctor { nfields: 0, .. });
+            k_target = cs.len() == 1 && matches!(self.ci(cs[0]).kind, CKind::Ctor { nfields: 0, .. });
         }
         let nminors = all_ctors.len() as u32;
         // recursors by name, one per block type
@@ -1717,9 +1717,9 @@ impl Worker {
                 _ => return reject("recursor names are not <type>.rec / <type>.rec_k"),
             }
         }
-        let r0 = &env.consts[rec_rows[0] as usize];
+        let r0 = &self.ci(rec_rows[0]);
         let lp: Vec<u32> = r0.lparams.iter().map(|&x| env.canon(x)).collect();
-        let ilp: Vec<u32> = env.consts[ind.types[0].row as usize].lparams.iter().map(|&x| env.canon(x)).collect();
+        let ilp: Vec<u32> = self.ci(ind.types[0].row).lparams.iter().map(|&x| env.canon(x)).collect();
         let elim_level = if elim_zero {
             if lp != ilp {
                 return reject("recursor universe parameters must be the inductive's");
@@ -1749,7 +1749,7 @@ impl Worker {
         let rec_llr = self.ll_intern(&rec_lvls);
         for j in 0..nt {
             let rr = rec_rows[j];
-            let c = &env.consts[rr as usize];
+            let c = &self.ci(rr);
             let CKind::Rec { all, nparams, nindices, nmotives, nminors: nm, rules, k, unsafe_: u2 } = &c.kind else {
                 unreachable!()
             };
@@ -1845,7 +1845,7 @@ impl Worker {
             // ---- the rules, for the constructors of type j (none for a
             // flagged block without large elimination; rules that never
             // fire are held out of the row, env.rs)
-            let rules = env.rec_rules_held.get(&rr).unwrap_or(rules);
+            let rules = self.env.rec_rules_held(&self.tr, rr).unwrap_or(rules);
             let cs = ind.types[j].ctors.clone();
             let want = if ind.fl.is_some_and(|b| !b.large) { 0 } else { cs.len() };
             if rules.len() != want {
@@ -1859,10 +1859,10 @@ impl Worker {
             let ctx = RuleCtx { doms: &doms, motives: &motives, minors: &minors, rec_rows: &rec_rows, rec_llr };
             for (ri, &(rctor, rnf, rhs)) in rules.iter().enumerate() {
                 let cr = cs[ri];
-                if !self.same_name(rctor, env.consts[cr as usize].name) {
+                if !self.same_name(rctor, self.env.consts.name(cr)) {
                     return reject("recursor rule for the wrong constructor");
                 }
-                let CKind::Ctor { nfields, .. } = env.consts[cr as usize].kind else { unreachable!() };
+                let CKind::Ctor { nfields, .. } = self.ci(cr).kind else { unreachable!() };
                 if rnf != nfields {
                     return reject("recursor rule: wrong number of fields");
                 }
@@ -2325,6 +2325,13 @@ impl Worker {
         self.fresh(d)
     }
 
+    /// Kompot: an annotation stripped by its name relies on that constant
+    fn ann_read(&self, c: u32) {
+        let r = self.env.known_row(c);
+        if r != NONE {
+            self.tr.builtin(r);
+        }
+    }
     /// Lean's `consume_type_annotations`: `outParam α`, `semiOutParam α`,
     /// `optParam α d`, `autoParam α t` are `α` (by the constant's name).
     fn sx_consume(&mut self, ind: &Ind, mut x: Sx) -> R<Sx> {
@@ -2336,8 +2343,10 @@ impl Worker {
             let Some((h, args)) = self.sx_view(n)? else { return Ok(n) };
             let Atom::Const(c, _) = self.sx_atom(h) else { return Ok(n) };
             if args.len() == 1 && (c == ind.ann[0] || c == ind.ann[1]) {
+                self.ann_read(c);
                 x = args[0];
             } else if args.len() == 2 && (c == ind.ann[2] || c == ind.ann[3]) {
+                self.ann_read(c);
                 x = args[0];
             } else {
                 return Ok(n);

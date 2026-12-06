@@ -789,7 +789,7 @@ impl Worker {
             let mut v: Vec<(u64, u64, u32)> = byr.into_iter().map(|(r, (c, d))| (c - d, c, r)).collect();
             v.sort_unstable_by(|a, b| b.cmp(a));
             for (rep, c, r) in v.into_iter().take(25) {
-                eprintln!("SHARE-U repeat {rep:>11} of {c:>11} {}", self.env.name_str(self.consts[r as usize].name));
+                eprintln!("SHARE-U repeat {rep:>11} of {c:>11} {}", self.env.name_str(self.env.consts.name(r)));
             }
         });
     }
@@ -802,7 +802,7 @@ impl Worker {
             v.sort_unstable_by(|a, b| b.cmp(a));
             for (n, (k, x)) in v.into_iter().take(20) {
                 let what = match k {
-                    0 | 1 => self.env.name_str(self.consts[x as usize].name).to_string(),
+                    0 | 1 => self.env.name_str(self.env.consts.name(x)).to_string(),
                     9 => format!("kind {x}"),
                     _ => format!("term {x} {}", self.g_term_str(x, 4)),
                 };
@@ -815,8 +815,8 @@ impl Worker {
             v.sort_unstable_by(|a, b| b.cmp(a));
             for (c, (k, x)) in v.into_iter().take(30) {
                 let what = match k {
-                    0 | 1 => self.env.name_str(self.consts[x as usize].name).to_string(),
-                    5 if x >= 10 => self.env.name_str(self.consts[(x - 10) as usize].name).to_string(),
+                    0 | 1 => self.env.name_str(self.env.consts.name(x)).to_string(),
+                    5 if x >= 10 => self.env.name_str(self.env.consts.name((x - 10))).to_string(),
                     _ => format!("term {x} {}", self.g_term_str(x, 4)),
                 };
                 eprintln!("GM {c:>12} {} {what}", ["stuck", "ctor", "clo", "thunk", "reimp-thunk", "reimp-kind"][k as usize]);
@@ -830,7 +830,7 @@ impl Worker {
         let Some(want) = std::env::var("SK_SHOW").ok() else { return };
         let d: u32 = std::env::var("SK_SHOW_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
         let want: Vec<&str> = want.split(',').collect();
-        for (r, c) in self.consts.iter().enumerate() {
+        for (r, c) in self.consts.iter_untraced().enumerate() {
             let n = self.env.name_str(c.name);
             if !want.iter().any(|w| *w == n) {
                 continue;
@@ -838,9 +838,9 @@ impl Worker {
             eprintln!("SHOW {n} row {r} kind {:?}", c.kind);
             eprintln!("  type  {}", self.g_term_str(c.ty, d));
             let v = match c.kind {
-                CKind::Defn { value, .. } => Some(value),
-                CKind::Thm { value: ThmVal::Main(v), .. } => Some(v),
-                CKind::Opaque { value, .. } => Some(value),
+                CKind::Defn { value, .. } => Some(value.peek()),
+                CKind::Thm { value, .. } => match value.peek() { ThmVal::Main(v) => Some(v), _ => None },
+                CKind::Opaque { value, .. } => Some(value.peek()),
                 _ => None,
             };
             if let Some(v) = v {
@@ -954,7 +954,7 @@ impl Worker {
         let ok = r.is_ok();
         if trace {
             let h = match self.val(v) {
-                Val::Neu { head: Head::Const(r, _), .. } => self.env.name_str(self.consts[r as usize].name).to_string(),
+                Val::Neu { head: Head::Const(r, _), .. } => self.env.name_str(self.env.consts.name(r)).to_string(),
                 Val::Thunk { term, .. } => format!("thunk {}", self.g_term_str(term, 3)),
                 _ => "other".into(),
             };
@@ -1103,11 +1103,10 @@ impl Worker {
                 (Obj::Nat(p), Obj::Nat(q)) => p == q,
                 (Obj::Str(i), Obj::Str(j)) => self.lit(*i) == self.lit(*j),
                 (Obj::Nat(n), Obj::Con { row, args, ctor: true, .. }) | (Obj::Con { row, args, ctor: true, .. }, Obj::Nat(n)) => {
-                    let c = self.canon_of_row(*row);
                     let k = self.env.known;
                     if n.is_zero() {
-                        c == k.nat_zero_lit && args.is_empty()
-                    } else if c == k.nat_succ_lit && args.len() == 1 {
+                        self.is_lit(*row, k.nat_zero, k.nat_zero_lit) && args.is_empty()
+                    } else if args.len() == 1 && self.is_lit(*row, k.nat_succ, k.nat_succ_lit) {
                         let p = mk(Obj::Nat(n - 1u32));
                         st.push((p, args[0].clone()));
                         true
@@ -1526,24 +1525,24 @@ impl Worker {
         }
         let env = self.env;
         let napp = Self::g_napps(m);
-        match &env.consts[row as usize].kind {
+        match &self.ci(row).kind {
             CKind::Ctor { .. } => {
                 // Nat.zero is the literal 0 (the kernel's Nat operations read
                 // it as one: `nat_ref`)
-                if napp == 0 && self.canon_of_row(row) == env.known.nat_zero_lit {
+                if napp == 0 && self.is_lit(row, self.env.known.nat_zero, self.env.known.nat_zero_lit) {
                     return Ok(C::Ob(mk(Obj::Nat(BigUint::zero()))));
                 }
-                if napp == 0 && self.canon_of_row(row) == env.known.nat_succ_lit {
+                if napp == 0 && self.is_lit(row, self.env.known.nat_succ, self.env.known.nat_succ_lit) {
                     return Ok(self.g_stuck(m, row, llr, true));
                 }
-                if napp >= 1 && self.canon_of_row(row) == env.known.nat_succ_lit {
+                if napp >= 1 && self.is_lit(row, self.env.known.nat_succ, self.env.known.nat_succ_lit) {
                     let x = Self::g_take_apps(m, 1).pop().unwrap();
                     m.fr.push(Fr::Nat1 { row, llr, op: SUCC, x: x.clone(), base: m.base });
                     m.base = m.el.len();
                     return Ok(C::Ob(x));
                 }
                 let mut args = Self::g_take_apps(m, usize::MAX);
-                if let CKind::Ctor { nparams, .. } = env.consts[row as usize].kind {
+                if let CKind::Ctor { nparams, .. } = self.ci(row).kind {
                     for a in args.iter_mut().take(nparams as usize) {
                         let erase = match &**a {
                             Obj::Th(c) => matches!(&*c.borrow(), Th::Delay(_, Env::Cons(_), _)),
@@ -1561,7 +1560,7 @@ impl Worker {
                 if napp <= maj {
                     return Ok(self.g_stuck(m, row, llr, true));
                 }
-                if self.ll_get(llr).len() != env.consts[row as usize].lparams.len() {
+                if self.ll_get(llr).len() != self.ci(row).lparams.len() {
                     return Ok(self.g_stuck(m, row, llr, false));
                 }
                 let mut pre = Self::g_take_apps(m, maj + 1);
@@ -1598,10 +1597,10 @@ impl Worker {
                 }
             }
             CKind::Defn { .. } | CKind::Thm { .. } => {
-                if !self.visible(row) || self.ll_get(llr).len() != env.consts[row as usize].lparams.len() {
+                if !self.visible(row) || self.ll_get(llr).len() != self.ci(row).lparams.len() {
                     return Ok(self.g_stuck(m, row, llr, false));
                 }
-                let op = env.nat_op[row as usize];
+                let op = self.env.nat_op(&self.tr, row);
                 if (1..=14).contains(&op) && napp == 2 {
                     let mut xs = Self::g_take_apps(m, 2);
                     let y = xs.pop().unwrap();
@@ -1652,7 +1651,7 @@ impl Worker {
     /// premise's binder type), and the projections name the structure.
     fn g_eta(&mut self, m: &mut Gm, row: u32, llr: u32, pre: &[O], major: &O) -> R<Option<C>> {
         let env = self.env;
-        let Some(&ind) = env.rec_major.get(&row) else { return Ok(None) };
+        let Some(ind) = self.env.rec_major(&self.tr, row) else { return Ok(None) };
         // as the kernel's `force`: a forced thunk is its value
         let mut x = major.clone();
         loop {
@@ -1677,15 +1676,15 @@ impl Worker {
         if crow == NONE {
             return Ok(None);
         }
-        let CKind::Ctor { nfields, .. } = self.consts[crow as usize].kind else { return Ok(None) };
-        let CKind::Rec { rules, .. } = &env.consts[row as usize].kind else { unreachable!() };
+        let CKind::Ctor { nfields, .. } = self.ci(crow).kind else { return Ok(None) };
+        let CKind::Rec { rules, .. } = &self.rci(row).kind else { unreachable!() };
         let cc = self.canon_of_row(crow);
         let Some(ri) = rules.iter().position(|r| env.canon(r.0) == cc) else { return Ok(None) };
         let (_, rn, rhs) = rules[ri];
         if rn != nfields || (rhs as usize) >= env.main.len() || env.main.n()[rhs as usize].rng != 0 {
             return Ok(None);
         }
-        let sname = self.consts[irow as usize].name;
+        let sname = self.env.consts.name(irow);
         let fields: Vec<O> = (0..nfields).map(|i| mk(Obj::Th(RefCell::new(Th::Proj(x.clone(), i, sname))))).collect();
         if STATS {
             self.stats.iota += 1;
@@ -1706,12 +1705,12 @@ impl Worker {
     /// is reduced: the unfolding takes those).
     fn g_cases(&mut self, m: &mut Gm, row: u32, llr: u32, napp: usize) -> R<Option<C>> {
         let Some((rrow, l)) = self.cases_shape(row) else { return Ok(None) };
-        if napp < l as usize || self.ll_get(llr).len() != self.consts[rrow as usize].lparams.len() {
+        if napp < l as usize || self.ll_get(llr).len() != self.ci(rrow).lparams.len() {
             return Ok(None);
         }
         let env = self.env;
-        let CKind::Rec { nparams, nindices, k, .. } = env.consts[rrow as usize].kind else { return Ok(None) };
-        if k || env.rec_major.get(&rrow).is_some_and(|&ind| {
+        let CKind::Rec { nparams, nindices, k, .. } = self.ci(rrow).kind else { return Ok(None) };
+        if k || self.env.rec_major(&self.tr, rrow).is_some_and(|ind| {
             let irow = env.known_row(ind);
             irow != NONE && self.structure_like(irow)
         }) {
@@ -1744,7 +1743,7 @@ impl Worker {
     /// The arguments a recursor's rule takes before the fields: parameters,
     /// motives, minor premises.
     fn rec_rule_pre(&self, row: u32) -> usize {
-        let CKind::Rec { nparams, nmotives, nminors, .. } = self.env.consts[row as usize].kind else { unreachable!() };
+        let CKind::Rec { nparams, nmotives, nminors, .. } = self.ci(row).kind else { unreachable!() };
         (nparams + nmotives + nminors) as usize
     }
 
@@ -1839,7 +1838,7 @@ impl Worker {
                 C::Ev(body, Self::g_push_env(env.clone(), r, a), *ls)
             }
             Obj::Con { row, llr, args, ctor: true, .. } if app => {
-                if self.canon_of_row(*row) == self.env.known.nat_succ_lit {
+                if self.is_lit(*row, self.env.known.nat_succ, self.env.known.nat_succ_lit) {
                     return self.g_delegate(m, &o).map(Ok);
                 }
                 let mut xs = args.clone();
@@ -1848,7 +1847,7 @@ impl Worker {
             }
             Obj::Con { row, args, ctor: true, .. } => {
                 let Some(El::Proj(idx, _)) = m.el.last().cloned() else { unreachable!() };
-                let CKind::Ctor { nparams, .. } = self.consts[*row as usize].kind else { unreachable!() };
+                let CKind::Ctor { nparams, .. } = self.ci(*row).kind else { unreachable!() };
                 match args.get((nparams + idx) as usize) {
                     Some(f) => {
                         m.el.pop();
@@ -1978,8 +1977,12 @@ impl Worker {
             Fr::Cases { row, llr, rrow, args, base } => {
                 m.base = base;
                 let env = self.env;
-                let CKind::Rec { nparams, nindices, rules, .. } = &env.consts[rrow as usize].kind else { unreachable!() };
+                let CKind::Rec { nparams, nindices, rules, .. } = &self.rci(rrow).kind else { unreachable!() };
                 let mi = (nparams + 1 + nindices) as usize;
+                // Kompot: the rules' constructor names were read with the
+                // recursor (`rci`); a literal is matched against them by
+                // the names Nat.zero and Nat.succ, a comparison of names
+                // that reads no other constant
                 let k = env.known;
                 let hit = match &*w {
                     Obj::Nat(n) => {
@@ -2080,13 +2083,12 @@ impl Worker {
     /// its major premise `major` in weak head normal form `w`.
     fn g_iota(&mut self, m: &mut Gm, row: u32, llr: u32, pre: Vec<O>, major: O, w: O) -> R<C> {
         let env = self.env;
-        let k = env.known;
         let (crow, fields): (u32, Vec<O>) = match &*w {
             Obj::Nat(n) => {
                 if n.is_zero() {
-                    (self.known_visible(k.nat_zero), Vec::new())
+                    (self.kvis(1), Vec::new())
                 } else {
-                    (self.known_visible(k.nat_succ), vec![mk(Obj::Nat(n - 1u32))])
+                    (self.kvis(2), vec![mk(Obj::Nat(n - 1u32))])
                 }
             }
             Obj::Str(i) => {
@@ -2105,7 +2107,7 @@ impl Worker {
             Obj::Con { row: cr, args, ctor: true, .. } => (*cr, args.clone()),
             _ => return self.g_iota_kernel(m, row, llr, pre, w),
         };
-        let CKind::Rec { rules, .. } = &env.consts[row as usize].kind else { unreachable!() };
+        let CKind::Rec { rules, .. } = &self.rci(row).kind else { unreachable!() };
         let ri = if crow == NONE {
             None
         } else {
@@ -2190,7 +2192,7 @@ impl Worker {
             return gstop("typed export too deep");
         }
         let env = self.env;
-        let CKind::Ctor { induct, nparams, .. } = env.consts[row as usize].kind else { return gstop("typed export") };
+        let CKind::Ctor { induct, nparams, .. } = self.ci(row).kind else { return gstop("typed export") };
         let np = nparams as usize;
         let tw = self.whnf(ty)?;
         let Some((irow, _, ispine)) = self.const_head(tw) else { return gstop("typed export: type") };
@@ -2201,11 +2203,11 @@ impl Worker {
             Some(a) if a.len() >= np => a[..np].to_vec(),
             _ => return gstop("typed export: parameters"),
         };
-        if self.ll_get(llr).len() != self.consts[row as usize].lparams.len() {
+        if self.ll_get(llr).len() != self.ci(row).lparams.len() {
             return gstop("typed export: levels");
         }
         let ls = self.mk_ls(row, llr);
-        let cty = self.consts[row as usize].ty;
+        let cty = self.ci(row).ty;
         let mut r = self.eval(cty, EMPTY, ls)?;
         let mut xs = ArgVec::new();
         for (i, a) in args.iter().enumerate() {

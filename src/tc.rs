@@ -1111,7 +1111,10 @@ pub struct Worker {
     nb: *const crate::env::Node,
     mlen: u32,
     /// `env.consts`, `env.row_of_name` without going through `env`
-    consts: &'static [ConstInfo],
+    consts: ConstsRef,
+    /// Kompot: the reads of the declaration being checked (`--brew`);
+    /// zero-sized in the plain checker
+    pub tr: Tracer,
     rows: &'static [u32],
     pub lv: Levels<'static>,
     ll: Vec<u32>,
@@ -1714,7 +1717,7 @@ macro_rules! sess_tables {
 }
 
 impl Worker {
-    pub fn new(env: &'static Env<'static>, shared: &'static Shared, first_fail: &'static AtomicU32, stack_limit: usize) -> Worker {
+    pub fn new(env: &'static Env<'static>, shared: &'static Shared, first_fail: &'static AtomicU32, stack_limit: usize, trace: bool) -> Worker {
         let x = 0u8;
         // milestone 18: the session's and the scratch arena's slabs
         let blk = crate::env::region().take();
@@ -1724,7 +1727,8 @@ impl Worker {
             m: blk.base,
             nb: crate::env::region().nodes(),
             mlen: env.main.len() as u32,
-            consts: &env.consts,
+            consts: env.consts.view(),
+            tr: Tracer::new(trace, env.consts.len(), env),
             rows: &env.row_of_name,
             lv: Levels::new(&env.lvl, &env.lvl_intern),
             ll: vec![0],
@@ -2156,7 +2160,7 @@ impl Worker {
                 v.sort_unstable_by(|a, b| b.cmp(a));
                 for (c, r) in v.into_iter().take(60) {
                     let k = ["unf", "iota", "cases", "fire", "match"][(r >> 28) as usize];
-                    eprintln!("UH {c:>12} {k:<5} {}", self.env.name_str(self.consts[(r & 0x0fff_ffff) as usize].name));
+                    eprintln!("UH {c:>12} {k:<5} {}", self.env.name_str(self.env.consts.name((r & 0x0fff_ffff))));
                 }
             }
         });
@@ -2314,6 +2318,45 @@ impl Worker {
         self.poison_shift(d);
     }
 
+    /// Kompot: declaration `d` is about to be checked (once, before every
+    /// attempt at it: its reads are appended through all of them). While
+    /// tracing, the tables a worker keeps across declarations whose entries
+    /// read other constants are emptied, the declaration gets a session of
+    /// its own and no fact of another declaration (eqp, peq) is kept.
+    pub fn kompot_begin(&mut self, d: u32, trap: Option<&[u64]>) {
+        #[cfg(not(gruszka_trace))]
+        let _ = (d, trap);
+        #[cfg(gruszka_trace)]
+        self.kompot_begin_on(d, trap);
+    }
+    #[cfg(gruszka_trace)]
+    fn kompot_begin_on(&mut self, d: u32, trap: Option<&[u64]>) {
+        if !self.tr.on() {
+            return;
+        }
+        let (first, n) = self.env.decl_rows[d as usize];
+        self.tr.begin(first, n, trap);
+        self.tr.local = Default::default();
+        clear_map!(self.cases);
+        clear_map!(self.matchers);
+        self.rplans.clear();
+        self.prop_pos = Default::default();
+        if self.kfresh() {
+            self.sess_end = true;
+            self.eqp = Default::default();
+            self.nm.flush_persistent();
+        }
+        if let Some((guard, n)) = self.tr.ktest {
+            if n == d {
+                if guard {
+                    self.tr.uncarryable("test knob GRUSZKA_KOMPOT_TEST_SHARED");
+                } else {
+                    self.tr.uncarryable_unguarded();
+                }
+            }
+        }
+    }
+
     /// Clears everything that depends on the declaration being checked.
     pub fn reset(&mut self, d: u32) {
         self.arena_full = false;
@@ -2335,6 +2378,7 @@ impl Worker {
         }
         self.sess_last = d;
         self.sess_len += 1;
+
         self.argstack.clear();
         self.wstates.clear();
         // milestone 38: the hand-up bound starts over with each declaration
@@ -2515,6 +2559,17 @@ impl Worker {
     /// declaration whose level parameters the current one has too? Typing
     /// is preserved when the environment grows, so the check is not redone.
     fn checked_before(&mut self, t: u32) -> bool {
+        if self.kfresh() {
+            return false;
+        }
+        let r = self.checked_before_in(t);
+        if r {
+            // Kompot: a fact of another declaration's check
+            self.tr.uncarryable("Shared.checked");
+        }
+        r
+    }
+    fn checked_before_in(&mut self, t: u32) -> bool {
         let x = self.shared.checked.get(t);
         if x == 0 {
             return false;
@@ -2812,7 +2867,7 @@ impl Worker {
     }
     /// Level substitution for constant `row` at level list `llr`.
     pub fn mk_ls(&mut self, row: u32, llr: u32) -> u32 {
-        if self.consts[row as usize].lparams.is_empty() {
+        if self.ci(row).lparams.is_empty() {
             return 0;
         }
         let llr = if llr & LL_POOL != 0 {
@@ -2834,7 +2889,7 @@ impl Worker {
         // milestone 25: the identity substitution (the constant's own
         // parameters, in order) is ls = 0, so its terms evaluate as they
         // are, and share what is known about them at ls = 0
-        let ps = &self.consts[row as usize].lparams;
+        let ps = &self.ci(row).lparams;
         let xs = self.ll_get(llr);
         let ident = LS_IDENT && xs.len() == ps.len() && xs.iter().zip(ps.iter()).all(|(&l, &p)| self.lv.get(l) == (crate::level::K_PARAM, self.env.canon(p), 0));
         if ident {
@@ -2853,9 +2908,11 @@ impl Worker {
         // class + 1, 0 unknown (a zeroed vector: pages made only when used)
         let c = self.pclass[row as usize];
         if c != 0 {
+            // Kompot: found from the row's parameter list alone
+            self.tr.read(row, P_SIG);
             return c - 1;
         }
-        let ps: Box<[u32]> = self.consts[row as usize].lparams.iter().map(|&n| self.env.canon(n)).collect();
+        let ps: Box<[u32]> = self.ci(row).lparams.iter().map(|&n| self.env.canon(n)).collect();
         let n = self.pclass_map.len() as u32;
         let c = *self.pclass_map.entry(ps).or_insert(n);
         self.pclass[row as usize] = c + 1;
@@ -2890,7 +2947,13 @@ impl Worker {
         let (row, llr) = self.lss[ls as usize];
         // milestone 14: no allocation on a miss (parameter names and levels
         // on the stack, the subst memo kept by the worker)
-        let ps: smallvec::SmallVec<[u32; 8]> = self.consts[row as usize].lparams.iter().map(|&n| self.env.canon(n)).collect();
+        // Kompot: `row` is the first constant of the parameter class
+        // (`mk_ls`), maybe not the one the check read (whose sig was read
+        // there, `pclass_of`). Every row of a class has the same list of
+        // canonical parameter names (the class's key), so what is read here
+        // is a function of the sig already read: no read of `row`, which may
+        // be any constant of the file
+        let ps: smallvec::SmallVec<[u32; 8]> = self.consts.untraced(row).lparams.iter().map(|&n| self.env.canon(n)).collect();
         let lvls: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::from_slice(self.ll_get(llr));
         let f = move |n: u32| -> Option<u32> { ps.iter().position(|&p| p == n).and_then(|i| lvls.get(i).copied()) };
         let mut budget = 32u32;
@@ -3866,14 +3929,103 @@ impl Worker {
         self.intern(Val::Lit(i))
     }
 
+    // Kompot: `Shared`'s per-row tables. `explicit` is found from the
+    // row's type alone (its sig is read on a hit); `shape` and `abbr` read
+    // other constants, so while tracing they are the declaration's own
+    // (`tr.local`), never another declaration's.
+    /// Kompot: while tracing (`--brew`, `--drink`, `--kompot-trap`) every
+    /// declaration in a session of its own, no fact kept across
+    /// declarations consulted. Derived here only: the checker built with
+    /// the tracer (`gruszka_trace`) always, the plain one never.
+    #[inline(always)]
+    fn kfresh(&self) -> bool {
+        cfg!(gruszka_trace)
+    }
+    #[inline(always)]
+    fn ks_get(&self, row: u32) -> u8 {
+        if self.tr.on() {
+            #[cfg(gruszka_trace)]
+            {
+                return self.tr.local.shape.get(&row).copied().unwrap_or(0);
+            }
+        }
+        self.shared.shape[row as usize].load(Ordering::Relaxed)
+    }
+    fn ks_or(&mut self, row: u32, bits: u8) {
+        if self.tr.on() {
+            #[cfg(gruszka_trace)]
+            {
+                *self.tr.local.shape.entry(row).or_insert(0) |= bits;
+                return;
+            }
+        }
+        self.shared.shape[row as usize].fetch_or(bits, Ordering::Relaxed);
+    }
+    #[inline(always)]
+    fn ka_get(&self, row: u32) -> u8 {
+        if self.tr.on() {
+            #[cfg(gruszka_trace)]
+            {
+                return self.tr.local.abbr.get(&row).copied().unwrap_or(0);
+            }
+        }
+        self.shared.abbr[row as usize].load(Ordering::Relaxed)
+    }
+    fn ka_set(&mut self, row: u32, k: u8) {
+        if self.tr.on() {
+            #[cfg(gruszka_trace)]
+            {
+                self.tr.local.abbr.insert(row, k);
+                return;
+            }
+        }
+        self.shared.abbr[row as usize].store(k, Ordering::Relaxed);
+    }
+    #[inline(always)]
+    fn ke_get(&self, row: u32) -> u64 {
+        let m = self.shared.explicit[row as usize].load(Ordering::Relaxed);
+        if m != 0 {
+            self.tr.read(row, P_SIG);
+        }
+        m
+    }
+    fn ke_set(&self, row: u32, m: u64) {
+        self.shared.explicit[row as usize].store(m, Ordering::Relaxed);
+    }
+
+    /// Recursor `row`, its sig read and the sig of its major premise's
+    /// inductive, on which its rules depend (`Env::rec_rules_held`).
+    #[inline(always)]
+    pub fn rci(&self, row: u32) -> &'static ConstInfo {
+        if self.tr.on() {
+            self.env.rec_rules_dep(&self.tr, row);
+        }
+        self.ci(row)
+    }
+
+    /// Constant `row`, its sig read.
+    #[inline(always)]
+    pub fn ci(&self, row: u32) -> &'static ConstInfo {
+        self.consts.get(&self.tr, row)
+    }
     #[inline(always)]
     pub fn row_of(&self, name: u32) -> u32 {
         self.rows.get(name as usize).copied().unwrap_or(NONE)
     }
     #[inline(always)]
     pub fn visible(&self, row: u32) -> bool {
-        let c = &self.consts[row as usize];
-        c.decl < self.cur_decl || (c.decl == self.cur_decl && c.group < self.self_vis)
+        // Kompot: `decl` is the row's place in the file (Kompot keys every
+        // read by it), not content; `group` is read only for the
+        // declaration's own rows (its place in its own block, own record)
+        let d = self.consts.decl(row);
+        let v = d < self.cur_decl || (d == self.cur_decl && self.consts.group(row) < self.self_vis);
+        if v && self.tr.on() {
+            // Kompot: found by name and declared before: its sig is read (a
+            // trap fails here when the trace holds no such read: a constant
+            // found by name is never treated as missing)
+            self.tr.read(row, P_SIG);
+        }
+        v
     }
 
     /// Evaluates term `t` in environment `env` under level substitution `ls`.
@@ -4648,7 +4800,7 @@ impl Worker {
         }
     }
     pub fn canon_of_row(&self, row: u32) -> u32 {
-        self.env.canon(self.consts[row as usize].name)
+        self.env.canon(self.consts.name(row))
     }
 
     // -----------------------------------------------------------------------
@@ -4661,7 +4813,7 @@ impl Worker {
                 LitVal::Nat(n) => Some(n),
                 _ => None,
             },
-            Val::Neu { head: Head::Const(r, _), spine: EMPTY } if self.canon_of_row(r) == self.env.known.nat_zero_lit => {
+            Val::Neu { head: Head::Const(r, _), spine: EMPTY } if self.is_lit(r, self.env.known.nat_zero, self.env.known.nat_zero_lit) => {
                 Some(&BIG_ZERO)
             }
             _ => None,
@@ -4673,15 +4825,84 @@ impl Worker {
                 LitVal::Nat(n) => Some(n.clone()),
                 _ => None,
             },
-            Val::Neu { head: Head::Const(r, _), spine: EMPTY } if self.canon_of_row(r) == self.env.known.nat_zero_lit => {
+            Val::Neu { head: Head::Const(r, _), spine: EMPTY } if self.is_lit(r, self.env.known.nat_zero, self.env.known.nat_zero_lit) => {
                 Some(BigUint::zero())
             }
             _ => None,
         }
     }
+    /// Built-in `BUILTINS[i]` when declared before the declaration (NONE:
+    /// not, recorded as absent).
+    pub(crate) fn kvis(&self, i: u32) -> u32 {
+        if !crate::env::KOMPOT {
+            // as before Kompot: the `Known` field (i is a constant at the
+            // call sites, the match folds)
+            let k = &self.env.known;
+            let canon = match i {
+                0 => k.nat,
+                1 => k.nat_zero,
+                2 => k.nat_succ,
+                17 => k.string,
+                18 => k.string_of_list,
+                20 => k.list_nil,
+                21 => k.list_cons,
+                22 => k.char_,
+                23 => k.char_of_nat,
+                24 => k.bool_true,
+                25 => k.bool_false,
+                _ => self.env.builtin_canon[i as usize],
+            };
+            return self.known_visible(canon);
+        }
+        let canon = self.env.builtin_canon[i as usize];
+        let r = if canon == NONE { NONE } else { self.env.known_row(canon) };
+        if r != NONE && self.visible(r) {
+            self.tr.builtin(r);
+            r
+        } else {
+            self.tr.absent(i);
+            NONE
+        }
+    }
+    #[allow(dead_code)]
     fn known_visible(&self, canon: u32) -> u32 {
         let r = self.env.known_row(canon);
-        if r != NONE && self.visible(r) { r } else { NONE }
+        if r != NONE && self.visible(r) {
+            // Kompot: a built-in found is a read of its sig
+            self.tr.builtin(r);
+            r
+        } else {
+            if self.tr.on() {
+                self.tr.absent(self.env.builtin_index(canon));
+            }
+            NONE
+        }
+    }
+    /// Row `r` is the built-in `canon` (a name the kernel treats by name):
+    /// the check relies on that constant's sig (for `nat_zero_lit` and
+    /// `nat_succ_lit`: that it has no universe parameters).
+    #[inline(always)]
+    pub fn is_known(&self, r: u32, canon: u32) -> bool {
+        if !crate::env::KOMPOT {
+            return self.canon_of_row(r) == canon;
+        }
+        if canon != NONE && self.canon_of_row(r) == canon {
+            self.tr.builtin(r);
+            true
+        } else {
+            false
+        }
+    }
+    /// Row `r` is the built-in `canon` as Lean's kernel matches it by
+    /// `mk_constant`, with no universe parameters (`lit`: `canon` when the
+    /// constant has none, NONE otherwise). A row of that name with universe
+    /// parameters answers no from its sig: the sig is read either way.
+    #[inline(always)]
+    pub fn is_lit(&self, r: u32, canon: u32, lit: u32) -> bool {
+        if !crate::env::KOMPOT {
+            return self.canon_of_row(r) == lit;
+        }
+        self.is_known(r, canon) && lit != NONE
     }
     /// A built-in reading (Bool or Nat constructors) is not available yet:
     /// a `false` found now may be `true` once it is, so the declaration
@@ -4692,7 +4913,7 @@ impl Worker {
         self.stats.known_miss += 1;
     }
     pub fn mk_bool(&mut self, b: bool) -> R<Option<V>> {
-        let r = self.known_visible(if b { self.env.known.bool_true } else { self.env.known.bool_false });
+        let r = self.kvis(if b { 24 } else { 25 });
         if r == NONE {
             self.known_missing();
             return Ok(None);
@@ -4702,14 +4923,14 @@ impl Worker {
     /// Nat literal to constructor form.
     pub fn nat_lit_ctor(&mut self, n: &BigUint) -> R<Option<V>> {
         if n.is_zero() {
-            let r = self.known_visible(self.env.known.nat_zero);
+            let r = self.kvis(1);
             if r == NONE {
                 self.known_missing();
                 return Ok(None);
             }
             Ok(Some(self.mk_const(r, LL_EMPTY)?))
         } else {
-            let r = self.known_visible(self.env.known.nat_succ);
+            let r = self.kvis(2);
             if r == NONE {
                 self.known_missing();
                 return Ok(None);
@@ -4723,11 +4944,11 @@ impl Worker {
     pub fn str_lit_expand(&mut self, s: &str) -> R<Option<V>> {
         let k = self.env.known;
         let (ol, nil, cons, ch, chn) = (
-            self.known_visible(k.string_of_list),
-            self.known_visible(k.list_nil),
-            self.known_visible(k.list_cons),
-            self.known_visible(k.char_),
-            self.known_visible(k.char_of_nat),
+            self.kvis(18),
+            self.kvis(20),
+            self.kvis(21),
+            self.kvis(22),
+            self.kvis(23),
         );
         if [ol, nil, cons, ch, chn].contains(&NONE) {
             return decline("string literal expansion needs String.ofList, List, Char and Char.ofNat declared before");
@@ -4958,7 +5179,7 @@ impl Worker {
         }
         let p = self.force(a0)?;
         let Some((row, _, sp)) = self.const_head(p) else { return Ok(None) };
-        if sp == EMPTY || self.env.nat_op[row as usize] != SHIFT_RIGHT {
+        if sp == EMPTY || self.env.nat_op(&self.tr, row) != SHIFT_RIGHT {
             return Ok(None);
         }
         let Some(sa) = self.app_args(sp) else { return Ok(None) };
@@ -5008,7 +5229,7 @@ impl Worker {
 
     fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
         let Some((row, _, spine)) = self.const_head(v) else { return Ok(None) };
-        if spine == EMPTY || self.env.nat_op[row as usize] == 0 {
+        if spine == EMPTY || self.env.nat_op(&self.tr, row) == 0 {
             return Ok(None);
         }
         // Lean asks for no free variables here. whnf does not (Pestka's
@@ -5039,7 +5260,7 @@ impl Worker {
         #[cfg(feature = "cnt")]
         let pat = if crate::natcnt::on() && (op == 4 || op == 8) {
             let p = self.force(args[0])?;
-            self.const_head(p).is_some_and(|(r, _, s)| s != EMPTY && self.env.nat_op[r as usize] == 13)
+            self.const_head(p).is_some_and(|(r, _, s)| s != EMPTY && self.env.nat_op(&self.tr, r) == 13)
         } else {
             false
         };
@@ -5246,7 +5467,7 @@ impl Worker {
         if !self.spine_has_proj(spine) {
             // without projections only recursors and quotients reduce here
             match head {
-                Head::Const(row, _) => match self.consts[row as usize].kind {
+                Head::Const(row, _) => match self.ci(row).kind {
                     CKind::Rec { .. } | CKind::Quot { kind: 2 | 3 } => {}
                     _ => return Ok((v, false)),
                 },
@@ -5275,7 +5496,7 @@ impl Worker {
             return Ok((v, false));
         }
         if let Head::Const(row, llr) = head {
-            match &self.consts[row as usize].kind {
+            match &self.ci(row).kind {
                 CKind::Rec { .. } => {
                     if let Some(r) = self.iota(row, llr, &elims)? {
                         if STATS { self.stats.iota += 1; }
@@ -5309,7 +5530,7 @@ impl Worker {
             b
         };
         let Some((row, _, spine)) = self.const_head(b) else { return Ok(None) };
-        let CKind::Ctor { nparams, .. } = self.consts[row as usize].kind else { return Ok(None) };
+        let CKind::Ctor { nparams, .. } = self.ci(row).kind else { return Ok(None) };
         let Some(args) = self.app_args(spine) else { return Ok(None) };
         let i = nparams as usize + idx as usize;
         Ok(args.get(i).copied())
@@ -5322,7 +5543,7 @@ impl Worker {
         }
         let mk = self.whnf(elims[mk_pos])?;
         let Some((row, _, spine)) = self.const_head(mk) else { return Ok(None) };
-        if !matches!(self.consts[row as usize].kind, CKind::Quot { kind: 1 }) {
+        if !matches!(self.ci(row).kind, CKind::Quot { kind: 1 }) {
             return Ok(None);
         }
         let Some(margs) = self.app_args(spine) else { return Ok(None) };
@@ -5335,18 +5556,18 @@ impl Worker {
 
     fn iota(&mut self, row: u32, llr: u32, elims: &[u32]) -> R<Option<V>> {
         let env = self.env;
-        let CKind::Rec { nparams, nindices, nmotives, nminors, .. } = &env.consts[row as usize].kind else {
+        let CKind::Rec { nparams, nindices, nmotives, nminors, .. } = &self.ci(row).kind else {
             return Ok(None);
         };
         let major_idx = *nparams as usize + *nmotives as usize + *nminors as usize + *nindices as usize;
         if elims.len() <= major_idx {
             return Ok(None);
         }
-        if self.ll_get(llr).len() != env.consts[row as usize].lparams.len() {
+        if self.ll_get(llr).len() != self.ci(row).lparams.len() {
             return Ok(None);
         }
         let Some((ri, fields)) = self.rec_rule(row, elims[major_idx])? else { return Ok(None) };
-        let CKind::Rec { rules, .. } = &env.consts[row as usize].kind else { unreachable!() };
+        let CKind::Rec { rules, .. } = &self.rci(row).kind else { unreachable!() };
         let rhs = rules[ri].2;
         let ls = self.mk_ls(row, llr);
         let pre = *nparams as usize + *nmotives as usize + *nminors as usize;
@@ -5409,7 +5630,7 @@ impl Worker {
         p
     }
     fn rule_plan_of(&mut self, row: u32, ri: u32, n: usize) -> Option<RPlan> {
-        let CKind::Rec { rules, .. } = &self.env.consts[row as usize].kind else { return None };
+        let CKind::Rec { rules, .. } = &self.rci(row).kind else { return None };
         let rhs = rules[ri as usize].2;
         if rhs >= self.mlen || self.trng(rhs) != 0 || n > u16::MAX as usize {
             return None;
@@ -5451,7 +5672,7 @@ impl Worker {
                 return None;
             }
             let r2 = self.row_of(self.ta(f));
-            if r2 == NONE || !matches!(self.consts[r2 as usize].kind, CKind::Rec { .. }) {
+            if r2 == NONE || !matches!(self.ci(r2).kind, CKind::Rec { .. }) {
                 return None;
             }
             let mut ps: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
@@ -5473,14 +5694,14 @@ impl Worker {
     /// recursor. Literals keep their own expansion (String is a structure).
     fn rec_rule(&mut self, row: u32, major: V) -> R<Option<(usize, ArgVec)>> {
         let env = self.env;
-        let CKind::Rec { rules, k, .. } = &env.consts[row as usize].kind else { return Ok(None) };
+        let CKind::Rec { rules, k, .. } = &self.rci(row).kind else { return Ok(None) };
         let mut major = major;
         if *k {
             major = self.to_ctor_when_k(row, major)?;
         }
         major = self.force(major)?;
         if !matches!(self.val(major), Val::Lit(_)) && !self.is_ctor_app_only(major) {
-            if let Some(&ind) = env.rec_major.get(&row) {
+            if let Some(ind) = self.env.rec_major(&self.tr, row) {
                 major = self.to_ctor_when_structure(row, ind, major)?;
             }
         }
@@ -5527,7 +5748,7 @@ impl Worker {
             }
         }
         let r = self.cases_shape_of(row);
-        self.shared.shape[row as usize].fetch_or(SH_CASES_KNOWN | if r.is_some() { SH_CASES_SOME } else { 0 }, Ordering::Relaxed);
+        self.ks_or(row, SH_CASES_KNOWN | if r.is_some() { SH_CASES_SOME } else { 0 });
         if r.is_some() {
             self.cases.insert(row, r);
         }
@@ -5535,11 +5756,12 @@ impl Worker {
     }
     #[inline(always)]
     fn shape_flag(&mut self, row: u32) -> u8 {
-        self.shared.shape[row as usize].load(Ordering::Relaxed)
+        self.ks_get(row)
     }
     fn cases_shape_of(&mut self, row: u32) -> Option<(u32, u32)> {
-        let c = &self.consts[row as usize];
+        let c = &self.ci(row);
         let CKind::Defn { value, .. } = c.kind else { return None };
+        let value = value.open(&self.tr, row, P_VALUE);
         if value >= self.mlen {
             return None;
         }
@@ -5567,7 +5789,7 @@ impl Worker {
         if rrow == NONE {
             return None;
         }
-        let CKind::Rec { nparams, nindices, nmotives: 1, nminors, ref rules, .. } = self.consts[rrow as usize].kind else {
+        let CKind::Rec { nparams, nindices, nmotives: 1, nminors, ref rules, .. } = self.rci(rrow).kind else {
             return None;
         };
         let (np, ni, nm) = (nparams, nindices, nminors);
@@ -5577,7 +5799,7 @@ impl Worker {
         // the recursor at the definition's own levels, in order
         let ps: Vec<u32> = c.lparams.iter().map(|&n| self.env.canon(n)).collect();
         let lv: Vec<u32> = self.ll_get(f).to_vec();
-        if lv.len() != ps.len() || self.consts[rrow as usize].lparams.len() != ps.len() {
+        if lv.len() != ps.len() || self.ci(rrow).lparams.len() != ps.len() {
             return None;
         }
         for (i, &x) in lv.iter().enumerate() {
@@ -5610,7 +5832,7 @@ impl Worker {
         // in the recursor's type, which the inductive check has matched
         // binder by binder (fields, then one induction hypothesis per
         // recursive field, then the motive applied: no Pi)
-        let mut rt = self.consts[rrow as usize].ty;
+        let mut rt = self.ci(rrow).ty;
         if rt >= self.mlen {
             return None;
         }
@@ -5678,14 +5900,15 @@ impl Worker {
             }
         }
         let r = self.match_shape_of(row);
-        self.shared.shape[row as usize].fetch_or(SH_MATCH_KNOWN | if r.is_some() { SH_MATCH_SOME } else { 0 }, Ordering::Relaxed);
+        self.ks_or(row, SH_MATCH_KNOWN | if r.is_some() { SH_MATCH_SOME } else { 0 });
         if r.is_some() {
             self.matchers.insert(row, r);
         }
         r
     }
     fn match_shape_of(&mut self, row: u32) -> Option<(u32, u32, u32)> {
-        let CKind::Defn { value, .. } = self.consts[row as usize].kind else { return None };
+        let CKind::Defn { value, .. } = self.ci(row).kind else { return None };
+        let value = value.open(&self.tr, row, P_VALUE);
         if value >= self.mlen {
             return None;
         }
@@ -5725,7 +5948,7 @@ impl Worker {
             return Ok(None);
         }
         let (rrow, cl) = self.cases_shape(crow).unwrap();
-        let CKind::Rec { nparams, nindices, k, .. } = self.consts[rrow as usize].kind else { return Ok(None) };
+        let CKind::Rec { nparams, nindices, k, .. } = self.ci(rrow).kind else { return Ok(None) };
         if k {
             return Ok(None);
         }
@@ -5743,7 +5966,7 @@ impl Worker {
         cargs.reverse();
         let ls = self.mk_ls(row, llr);
         let cllr = self.const_ll(f, ls);
-        if self.ll_get(cllr).len() != self.consts[rrow as usize].lparams.len() {
+        if self.ll_get(cllr).len() != self.ci(rrow).lparams.len() {
             return Ok(None);
         }
         if !self.visible(crow) {
@@ -5776,12 +5999,12 @@ impl Worker {
     /// unfolding, the recursor's rule and beta give, without them).
     fn cases_direct(&mut self, row: u32, llr: u32, args: &[V]) -> R<Option<V>> {
         let Some((rrow, l)) = self.cases_shape(row) else { return Ok(None) };
-        if (args.len() as u32) < l || self.ll_get(llr).len() != self.consts[rrow as usize].lparams.len() {
+        if (args.len() as u32) < l || self.ll_get(llr).len() != self.ci(rrow).lparams.len() {
             return Ok(None);
         }
-        let CKind::Rec { nparams, nindices, .. } = self.consts[rrow as usize].kind else { return Ok(None) };
+        let CKind::Rec { nparams, nindices, .. } = self.ci(rrow).kind else { return Ok(None) };
         let mi = (nparams + 1 + nindices) as usize;
-        if matches!(self.consts[rrow as usize].kind, CKind::Rec { k: true, .. }) {
+        if matches!(self.ci(rrow).kind, CKind::Rec { k: true, .. }) {
             // K: the recursor builds the constructor from the major's type
             // and its parameters; let it do so
             return Ok(None);
@@ -5797,7 +6020,7 @@ impl Worker {
 
     pub fn is_ctor_app(&self, v: V) -> bool {
         match self.const_head(v) {
-            Some((r, _, _)) => matches!(self.consts[r as usize].kind, CKind::Ctor { .. }),
+            Some((r, _, _)) => matches!(self.ci(r).kind, CKind::Ctor { .. }),
             None => false,
         }
     }
@@ -5808,20 +6031,20 @@ impl Worker {
     /// (Lean's is_constructor_app does not see through Expr.proj).
     pub fn is_ctor_app_only(&self, v: V) -> bool {
         match self.const_head(v) {
-            Some((r, _, sp)) => matches!(self.consts[r as usize].kind, CKind::Ctor { .. }) && self.app_args(sp).is_some(),
+            Some((r, _, sp)) => matches!(self.ci(r).kind, CKind::Ctor { .. }) && self.app_args(sp).is_some(),
             None => false,
         }
     }
 
     pub fn ind_info(&self, row: u32) -> Option<(u32, u32, &[u32], bool)> {
-        match &self.consts[row as usize].kind {
+        match &self.ci(row).kind {
             CKind::Induct { nparams, nindices, ctors, is_rec, .. } => Some((*nparams, *nindices, ctors, *is_rec)),
             _ => None,
         }
     }
     /// The flags of inductive `row` (lean4export 3.2), `None` without them.
     pub fn ind_flags(&self, row: u32) -> Option<IndFlags> {
-        match &self.consts[row as usize].kind {
+        match &self.ci(row).kind {
             CKind::Induct { flags, .. } => *flags,
             _ => None,
         }
@@ -5832,7 +6055,7 @@ impl Worker {
     /// allows only on such a type (the shape is asked here too, so a flag
     /// not checked yet never reaches a type without one constructor).
     pub fn structure_like(&self, row: u32) -> bool {
-        match &self.consts[row as usize].kind {
+        match &self.ci(row).kind {
             CKind::Induct { nindices: 0, ctors, is_rec, flags, .. } if ctors.len() == 1 => match flags {
                 Some(f) => f.has_eta,
                 None => !*is_rec,
@@ -5842,7 +6065,7 @@ impl Worker {
     }
 
     fn to_ctor_when_k(&mut self, rec_row: u32, major: V) -> R<V> {
-        let Some(&ind) = self.env.rec_major.get(&rec_row) else { return Ok(major) };
+        let Some(ind) = self.env.rec_major(&self.tr, rec_row) else { return Ok(major) };
         let t = self.infer_val(major)?;
         let t = self.whnf(t)?;
         let Some((irow, illr, ispine)) = self.const_head(t) else { return Ok(major) };
@@ -5870,7 +6093,7 @@ impl Worker {
             self.stats.ktrap[0] += 1;
             self.stats.ktrap[1] += self.ticks.wrapping_sub(t0 as u32) as u64;
             if self.ktrap >= 2 {
-                eprintln!("KTRAP decl {} rec {} ticks {} result {r}\n  t  = {}\n  nt = {}", self.cur_decl, self.env.name_str(self.consts[rec_row as usize].name), self.ticks.wrapping_sub(t0 as u32) as u64, self.vshow(t, 6), self.vshow(nt, 6));
+                eprintln!("KTRAP decl {} rec {} ticks {} result {r}\n  t  = {}\n  nt = {}", self.cur_decl, self.env.name_str(self.env.consts.name(rec_row)), self.ticks.wrapping_sub(t0 as u32) as u64, self.vshow(t, 6), self.vshow(nt, 6));
                 std::process::exit(7);
             }
             return if r { Ok(capp) } else { Ok(major) };
@@ -5913,14 +6136,14 @@ impl Worker {
     /// motive universe more otherwise), and its `all` against the block.
     fn rec_elim_any_sort(&self, rec_row: u32) -> bool {
         let env = self.env;
-        let c = &env.consts[rec_row as usize];
+        let c = &self.ci(rec_row);
         let CKind::Rec { all, .. } = &c.kind else { return false };
         let Some(&first) = all.first() else { return false };
         let frow = env.known_row(env.canon(first));
-        if frow == NONE || !matches!(env.consts[frow as usize].kind, CKind::Induct { .. }) {
+        if frow == NONE || !matches!(self.ci(frow).kind, CKind::Induct { .. }) {
             return false;
         }
-        c.lparams.len() == env.consts[frow as usize].lparams.len() + 1
+        c.lparams.len() == self.ci(frow).lparams.len() + 1
     }
 
     fn expand_eta_struct(&mut self, irow: u32, tllr: u32, tspine: u32, v: V) -> R<V> {
@@ -5929,14 +6152,14 @@ impl Worker {
         if crow == NONE {
             return Ok(v);
         }
-        let CKind::Ctor { nfields, .. } = self.consts[crow as usize].kind else { return Ok(v) };
+        let CKind::Ctor { nfields, .. } = self.ci(crow).kind else { return Ok(v) };
         let Some(targs) = self.app_args(tspine) else { return Ok(v) };
         if targs.len() < np as usize {
             return Ok(v);
         }
         let c = self.mk_const(crow, tllr)?;
         let mut r = self.mk_app(c, &targs[..np as usize])?;
-        let sname = self.consts[irow as usize].name;
+        let sname = self.env.consts.name(irow);
         for i in 0..nfields {
             let p = self.proj_val(v, i, sname)?;
             r = self.apply(r, p)?;
@@ -5946,19 +6169,21 @@ impl Worker {
 
     /// Value of a theorem's or definition's body, if it can be unfolded.
     fn decl_value(&mut self, row: u32) -> R<Option<u32>> {
-        match self.consts[row as usize].kind {
-            CKind::Defn { value, .. } => Ok(Some(value)),
-            CKind::Thm { value: ThmVal::Main(v), .. } => Ok(Some(v)),
-            CKind::Thm { value: ThmVal::Block(bi), .. } => {
-                if let Some(&r) = self.block_roots.get(&bi) {
-                    return Ok(r);
+        match self.ci(row).kind {
+            CKind::Defn { value, .. } => Ok(Some(value.open(&self.tr, row, P_VALUE))),
+            CKind::Thm { value, .. } => match value.open(&self.tr, row, P_VALUE) {
+                ThmVal::Main(v) => Ok(Some(v)),
+                ThmVal::Block(bi) => {
+                    if let Some(&r) = self.block_roots.get(&bi) {
+                        return Ok(r);
+                    }
+                    self.stats.blocks_foreign += 1;
+                    let r = self.decode_block(bi).ok();
+                    let r = r.filter(|&t| self.trng(t) == 0);
+                    self.block_roots.insert(bi, r);
+                    Ok(r)
                 }
-                self.stats.blocks_foreign += 1;
-                let r = self.decode_block(bi).ok();
-                let r = r.filter(|&t| self.trng(t) == 0);
-                self.block_roots.insert(bi, r);
-                Ok(r)
-            }
+            },
             _ => Ok(None),
         }
     }
@@ -6012,9 +6237,9 @@ impl Worker {
         if !self.visible(row) {
             return None;
         }
-        let c = &self.consts[row as usize];
+        let c = &self.ci(row);
         let hint = match &c.kind {
-            CKind::Defn { hint, .. } => *hint,
+            CKind::Defn { hint, .. } => hint.open(&self.tr, row, P_HINTS),
             CKind::Thm { .. } => Hint::Opaque,
             _ => return None,
         };
@@ -6051,7 +6276,7 @@ impl Worker {
         // not fold with a free variable on the other side (Lean's guard),
         // so the shift was unfolded and each `2 * m` came to Nat.mul's
         // recursion on m, peeling the literal one by one
-        if self.env.nat_op[row as usize] != 0 && !self.has_fvar(v) {
+        if self.env.nat_op(&self.tr, row) != 0 && !self.has_fvar(v) {
             if let Some(n) = self.reduce_nat(v)? {
                 return Ok(Some(n));
             }
@@ -6069,7 +6294,7 @@ impl Worker {
         // (only an application over the derivation's own variables: a
         // value without them is the session's, whose memos must stay the
         // reference's)
-        if self.env.nat_op[row as usize] != 0 && self.rule_natstop && self.rl_deriving() {
+        if self.env.nat_op(&self.tr, row) != 0 && self.rule_natstop && self.rl_deriving() {
             let vs = self.rl_vars();
             let mut fuel = 256u32;
             let own = self.mentions_fvr(v, &|i| vs.contains(&i), &mut fuel);
@@ -6085,7 +6310,7 @@ impl Worker {
         }
         // milestone 53: a derivation that unfolds an operation the kernel
         // computes on literals makes no rule
-        if self.env.nat_op[row as usize] != 0 {
+        if self.env.nat_op(&self.tr, row) != 0 {
             self.rl_nat_unfolded();
         }
         Ok(Some(self.unfold_body(v, row, llr, spine, body)?))
@@ -6597,7 +6822,7 @@ impl Worker {
         if row == NONE || !self.visible(row) {
             return reject(format!("unknown constant {}", self.env.name_str(name)));
         }
-        let c = &self.consts[row as usize];
+        let c = &self.ci(row);
         if self.ll_get(t).len() != c.lparams.len() {
             return reject(format!("wrong number of universe levels for {}", self.env.name_str(name)));
         }
@@ -7069,7 +7294,7 @@ impl Worker {
 
     fn lit_type(&mut self, nat: bool) -> R<V> {
         let k = self.env.known;
-        let r = self.known_visible(if nat { k.nat } else { k.string });
+        let r = self.kvis(if nat { 0 } else { 17 });
         if r == NONE {
             return decline("literal used before Nat/String is declared");
         }
@@ -7375,11 +7600,11 @@ impl Worker {
         if crow == NONE {
             return reject("projection: missing constructor");
         }
-        if self.ll_get(illr).len() != self.consts[crow as usize].lparams.len() {
+        if self.ll_get(illr).len() != self.ci(crow).lparams.len() {
             return reject("projection: universe levels");
         }
         let cls = self.mk_ls(crow, illr);
-        let cty = self.consts[crow as usize].ty;
+        let cty = self.ci(crow).ty;
         let mut r = self.eval(cty, EMPTY, cls)?;
         for i in 0..np as usize {
             let w = self.whnf(r)?;
@@ -7423,8 +7648,8 @@ impl Worker {
             return Ok(b);
         }
         let Some((np, ni, _, _)) = self.ind_info(row) else { return Ok(false) };
-        let ty = self.consts[row as usize].ty;
-        let ps: Vec<u32> = self.consts[row as usize].lparams.iter().map(|&n| self.env.canon(n)).collect();
+        let ty = self.ci(row).ty;
+        let ps: Vec<u32> = self.ci(row).lparams.iter().map(|&n| self.env.canon(n)).collect();
         let lv: Vec<u32> = ps.iter().map(|&p| self.lv.param(p)).collect();
         let llr = self.ll_intern(&lv);
         let ls = self.mk_ls(row, llr);
@@ -7506,7 +7731,7 @@ impl Worker {
                     Head::FVar(i) => self.fv_ty[i as usize],
                     Head::Const(row, llr) => {
                         let ls = self.mk_ls(row, llr);
-                        let ty = self.consts[row as usize].ty;
+                        let ty = self.ci(row).ty;
                         self.eval(ty, EMPTY, ls)?
                     }
                     Head::Stuck(x) => self.infer_val(x)?,
@@ -7683,7 +7908,7 @@ impl Worker {
             Val::CloI { term, .. } => format!("λI[{}]", tn(self, term)),
             Val::Thunk { term, .. } => format!("T[{}]", tn(self, term)),
             Val::Neu { head, spine } => {
-                let h = match head { Head::Const(r, _) => self.env.name_str(self.consts[r as usize].name), Head::FVar(i) => format!("x{i}"), Head::Stuck(x) => format!("({})", self.vshow(x, d - 1)) };
+                let h = match head { Head::Const(r, _) => self.env.name_str(self.env.consts.name(r)), Head::FVar(i) => format!("x{i}"), Head::Stuck(x) => format!("({})", self.vshow(x, d - 1)) };
                 let args: Vec<String> = self.sp.args(spine).iter().map(|&e| if e & PROJ_BIT != 0 { ".p".into() } else { self.vshow(e, d - 1) }).collect();
                 if args.is_empty() { h } else { format!("({} {})", h, args.join(" ")) }
             }
@@ -7738,6 +7963,7 @@ impl Worker {
             if let Some(&d) = self.eqp.get(&key) {
                 if d < self.cur_decl {
                     cn!(945);
+                    self.tr.uncarryable("eqp");
                     self.stats.eqp_hits += 1;
                     self.eq_put(pk, true);
                     return Ok(true);
@@ -7799,6 +8025,7 @@ impl Worker {
                 if self.nm.closed(na) && self.nm.closed(nb) {
                     if let Some(&x) = self.nm.peq.get(&k) {
                         if ((x >> 1) as u32) < self.cur_decl {
+                            self.tr.uncarryable("peq");
                             self.nm.phits += 1;
                             cn!(949);
                             let r = x & 1 != 0;
@@ -8421,12 +8648,19 @@ impl Worker {
                 // milestone 23: a function of (row, n) (the constant's
                 // declared type read syntactically), direct-mapped for the
                 // worker's life; a lost slot is only a walk again
+                // Kompot: the walk reads the sigs of the constants heading
+                // the type's families too (`const_sort_not_zero`), which the
+                // key (row, n) does not hold: while tracing every
+                // declaration walks for itself
+                if self.tr.on() {
+                    return self.tele_not_proof(&[], self.ci(row).ty, n);
+                }
                 let i = (hmix(row as u64, n as u64) >> 20) as usize & TNP_MASK;
                 let e = self.tnp_dm[i].get();
                 if e[0] == row && e[1] == n as u32 && e[2] != 0 {
                     return e[2] == 2;
                 }
-                let r = self.tele_not_proof(&[], self.consts[row as usize].ty, n);
+                let r = self.tele_not_proof(&[], self.ci(row).ty, n);
                 self.tnp_dm[i].set([row, n as u32, 1 + r as u32]);
                 r
             }
@@ -8448,7 +8682,7 @@ impl Worker {
     /// Constant `r`'s type past `k` pis is a sort never zero at any levels:
     /// `r a1 .. ak` is a type whose elements are not proofs.
     fn const_sort_not_zero(&self, r: u32, k: usize) -> bool {
-        let mut u = self.consts[r as usize].ty;
+        let mut u = self.ci(r).ty;
         for _ in 0..k {
             if !is_pi(self.tk(u)) {
                 return false;
@@ -8500,7 +8734,7 @@ impl Worker {
         match self.tk(h) {
             CONST => {
                 let r = self.row_of(self.ta(h));
-                r != NONE && sort_end(self, self.consts[r as usize].ty)
+                r != NONE && sort_end(self, self.ci(r).ty)
             }
             BVAR => {
                 let j = self.ta(h) as usize;
@@ -8526,7 +8760,7 @@ impl Worker {
             return false;
         }
         let mut ctx: SmallVec16 = SmallVec16::new();
-        let mut t = self.consts[crow as usize].ty;
+        let mut t = self.ci(crow).ty;
         for _ in 0..(np + idx) {
             if !is_pi(self.tk(t)) {
                 return false;
@@ -8547,12 +8781,12 @@ impl Worker {
     /// is a proof. Read from the recursor's declared type, no inference.
     fn proof_by_rec(&mut self, v: V) -> bool {
         let Val::Neu { head: Head::Const(row, llr), spine } = self.val(v) else { return false };
-        let CKind::Rec { nparams, nmotives, nminors, nindices, .. } = self.consts[row as usize].kind else { return false };
+        let CKind::Rec { nparams, nmotives, nminors, nindices, .. } = self.ci(row).kind else { return false };
         let major_idx = (nparams + nmotives + nminors + nindices) as usize;
         if spine == EMPTY || self.sp.len(spine) <= major_idx || self.spine_has_proj(spine) {
             return false;
         }
-        if self.ll_get(llr).len() != self.consts[row as usize].lparams.len() {
+        if self.ll_get(llr).len() != self.ci(row).lparams.len() {
             return false;
         }
         let l = match self.rec_msort.get(&row) {
@@ -8577,7 +8811,7 @@ impl Worker {
     /// k pis is a sort. NONE otherwise.
     fn rec_motive_sort(&self, row: u32, n: usize) -> u32 {
         let mut doms: SmallVec16 = SmallVec16::new();
-        let mut t = self.consts[row as usize].ty;
+        let mut t = self.ci(row).ty;
         for _ in 0..n {
             if !is_pi(self.tk(t)) {
                 return NONE;
@@ -8630,7 +8864,7 @@ impl Worker {
         match self.val(v) {
             Val::Lit(i) => matches!(self.lit(i), LitVal::Nat(n) if !n.is_zero()),
             Val::Neu { head: Head::Const(r, _), spine } if spine != EMPTY => {
-                self.canon_of_row(r) == self.env.known.nat_succ_lit && self.sp.len(spine) == 1 && self.sp.args(spine)[0] & PROJ_BIT == 0
+                self.is_lit(r, self.env.known.nat_succ, self.env.known.nat_succ_lit) && self.sp.len(spine) == 1 && self.sp.args(spine)[0] & PROJ_BIT == 0
             }
             _ => false,
         }
@@ -8647,7 +8881,7 @@ impl Worker {
                 Ok(None)
             }
             Val::Neu { head: Head::Const(r, _), spine } if spine != EMPTY => {
-                if self.canon_of_row(r) == self.env.known.nat_succ_lit && self.sp.len(spine) == 1 {
+                if self.is_lit(r, self.env.known.nat_succ, self.env.known.nat_succ_lit) && self.sp.len(spine) == 1 {
                     let e = self.sp.args(spine)[0];
                     if e & PROJ_BIT == 0 {
                         return Ok(Some(e));
@@ -8661,7 +8895,7 @@ impl Worker {
     fn is_nat_zero(&self, v: V) -> bool {
         match self.val(v) {
             Val::Lit(i) => matches!(self.lit(i), LitVal::Nat(n) if n.is_zero()),
-            Val::Neu { head: Head::Const(r, _), spine: EMPTY } => self.canon_of_row(r) == self.env.known.nat_zero_lit,
+            Val::Neu { head: Head::Const(r, _), spine: EMPTY } => self.is_lit(r, self.env.known.nat_zero, self.env.known.nat_zero_lit),
             _ => false,
         }
     }
@@ -9384,7 +9618,7 @@ impl Worker {
     /// Is `v` an application `reduce_nat` folds (a `Nat` operation)?
     fn nat_fold_head(&self, v: V) -> bool {
         match self.const_head(v) {
-            Some((row, _, spine)) => spine != EMPTY && self.env.nat_op[row as usize] != 0,
+            Some((row, _, spine)) => spine != EMPTY && self.env.nat_op(&self.tr, row) != 0,
             None => false,
         }
     }
@@ -9798,10 +10032,10 @@ impl Worker {
             return true;
         }
         if c >= 2 {
-            let mut k = self.shared.abbr[row as usize].load(Ordering::Relaxed);
+            let mut k = self.ka_get(row);
             if k == 0 {
                 k = self.abbr_shape_of(row);
-                self.shared.abbr[row as usize].store(k, Ordering::Relaxed);
+                self.ka_set(row, k);
             }
             if c == 2 {
                 return k >= 2;
@@ -9827,10 +10061,10 @@ impl Worker {
         if ea.len() != eb.len() {
             return false;
         }
-        let mut m = self.shared.explicit[row as usize].load(Ordering::Relaxed);
+        let mut m = self.ke_get(row);
         if m == 0 {
             m = self.explicit_mask(row);
-            self.shared.explicit[row as usize].store(m, Ordering::Relaxed);
+            self.ke_set(row, m);
         }
         let ea = self.sp.args(sa);
         let eb = self.sp.args(sb);
@@ -9881,7 +10115,8 @@ impl Worker {
     /// definition of shape 4 (casesOn, matchers), or a projection of one
     /// (brecOn); read at most 4 definitions deep.
     fn abbr_shape_d(&self, row: u32, d: u32) -> u8 {
-        let CKind::Defn { value, .. } = self.consts[row as usize].kind else { return 1 };
+        let CKind::Defn { value, .. } = self.ci(row).kind else { return 1 };
+        let value = value.open(&self.tr, row, P_VALUE);
         if value >= self.mlen {
             return 1;
         }
@@ -9902,7 +10137,7 @@ impl Worker {
         if self.tk(h) == CONST {
             let r = self.row_of(self.ta(h));
             if r != NONE {
-                match self.consts[r as usize].kind {
+                match self.ci(r).kind {
                     CKind::Ctor { .. } => return 3,
                     CKind::Rec { .. } => return 4,
                     CKind::Defn { .. } if d < 4 && r != row => {
@@ -9919,7 +10154,7 @@ impl Worker {
     /// Bit i: argument i of constant `row` is an explicit binder of its
     /// type (or past the pis read); bit 63 always set (so never 0).
     fn explicit_mask(&self, row: u32) -> u64 {
-        let mut t = self.consts[row as usize].ty;
+        let mut t = self.ci(row).ty;
         let mut m = 1u64 << 63;
         let mut i = 0;
         while i < 63 {
@@ -10162,11 +10397,17 @@ impl Worker {
     fn unused_args(&mut self, row: u32) -> (u8, u64) {
         let l = self.shared.unused_l[row as usize].load(Ordering::Acquire);
         if l != 0 {
+            // Kompot: found from the definition's value alone
+            self.tr.read(row, P_VALUE);
             let m = self.shared.unused_m[row as usize].load(Ordering::Relaxed);
             return (if l == 255 { 255 } else { l - 1 }, m);
         }
-        let r = match self.consts[row as usize].kind {
-            CKind::Defn { value, .. } if value < self.mlen => {
+        let dv = match self.ci(row).kind {
+            CKind::Defn { value, .. } => value.open(&self.tr, row, P_VALUE),
+            _ => NONE,
+        };
+        let r = match dv {
+            value if value < self.mlen => {
                 let mut b = value;
                 let mut l = 0u32;
                 while is_lam(self.tk(b)) && l < 64 {
@@ -10202,7 +10443,7 @@ impl Worker {
             return Ok(m);
         }
         let ls = self.mk_ls(row, llr);
-        let mut t = self.consts[row as usize].ty;
+        let mut t = self.ci(row).ty;
         let mut ctx: Vec<u32> = Vec::new();
         let mut m = 0u64;
         let mut i = 0;
@@ -10261,14 +10502,14 @@ impl Worker {
                 if crow == NONE {
                     return false;
                 }
-                let cty = self.consts[crow as usize].ty;
+                let cty = self.ci(crow).ty;
                 let Some(l) = peel(self, cty) else { return false };
                 if self.lv.zeroish(l) {
                     return true;
                 }
                 let llr2 = self.lsub_ll(f, ls);
                 let llr2 = self.canon_ll(llr2);
-                if self.ll_get(llr2).len() != self.consts[crow as usize].lparams.len() {
+                if self.ll_get(llr2).len() != self.ci(crow).lparams.len() {
                     return false;
                 }
                 let ls2 = self.mk_ls(crow, llr2);
@@ -10440,7 +10681,7 @@ impl Worker {
     /// irrelevance, not compared.
     fn try_eta_struct(&mut self, a: V, b: V) -> R<bool> {
         let Some((crow, cll, spine)) = self.const_head(b) else { return Ok(false) };
-        let CKind::Ctor { induct, nparams, nfields, .. } = self.consts[crow as usize].kind else { return Ok(false) };
+        let CKind::Ctor { induct, nparams, nfields, .. } = self.ci(crow).kind else { return Ok(false) };
         let Some(args) = self.app_args(spine) else { return Ok(false) };
         if args.len() != nparams as usize + nfields as usize {
             return Ok(false);
@@ -10454,7 +10695,7 @@ impl Worker {
         if !self.defeq(ta, tb)? {
             return Ok(false);
         }
-        let sname = self.consts[irow as usize].name;
+        let sname = self.env.consts.name(irow);
         let skip = if true { self.prop_positions(crow, cll)? } else { 0 };
         for i in 0..nfields {
             let k = nparams as u32 + i as u32;
@@ -10481,7 +10722,7 @@ impl Worker {
         }
         let Some((crow, _, spine)) = self.const_head(b) else { return Ok(false) };
         let Some(args) = self.app_args(spine) else { return Ok(false) };
-        match self.consts[crow as usize].kind {
+        match self.ci(crow).kind {
             CKind::Ctor { induct, nparams, nfields, .. } => {
                 if args.len() >= nparams as usize + nfields as usize {
                     return Ok(false);
@@ -10501,7 +10742,7 @@ impl Worker {
                     return Ok(false);
                 }
                 if !k {
-                    let Some(&ind) = self.env.rec_major.get(&crow) else { return Ok(false) };
+                    let Some(ind) = self.env.rec_major(&self.tr, crow) else { return Ok(false) };
                     let irow = self.env.known_row(ind);
                     if irow == NONE || !self.visible(irow) || !self.structure_like(irow) {
                         return Ok(false);
@@ -10541,7 +10782,7 @@ impl Worker {
             if let Val::Lit(i) = self.val(x) {
                 if let LitVal::Str(s) = self.lit(i).clone() {
                     if let Some((r, _, sp)) = self.const_head(y) {
-                        if sp != EMPTY && self.canon_of_row(r) == self.env.known.string_of_list {
+                        if sp != EMPTY && self.is_known(r, self.env.known.string_of_list) {
                             let Some(e) = self.str_lit_expand(&s)? else { return Ok(None) };
                             let e = self.whnf(e)?;
                             return Ok(Some(self.defeq(e, y)?));
@@ -10576,7 +10817,7 @@ impl Worker {
         if crow == NONE {
             return Ok(false);
         }
-        let CKind::Ctor { nfields, .. } = self.consts[crow as usize].kind else { return Ok(false) };
+        let CKind::Ctor { nfields, .. } = self.ci(crow).kind else { return Ok(false) };
         if nfields != 0 && !self.unit_like_type(ta, &mut FxHashMap::default())? {
             return Ok(false);
         }
@@ -10661,7 +10902,7 @@ impl Worker {
 
     pub fn setup_decl(&mut self, row: u32, safety: u8) {
         self.safety = safety;
-        self.cur_lparams = self.consts[row as usize].lparams.iter().map(|&n| self.env.canon(n)).collect();
+        self.cur_lparams = self.ci(row).lparams.iter().map(|&n| self.env.canon(n)).collect();
         self.cur_lp_list = NONE;
         self.cur_lp = self.lp_list();
         self.lp_ok.clear();
@@ -10703,7 +10944,7 @@ impl Worker {
     #[cold]
     #[inline(never)]
     fn infer_known(&mut self, t: u32, env: u32) -> R<V> {
-        if t < self.mlen && self.trng(t) != 0 {
+        if t < self.mlen && self.trng(t) != 0 && !self.kfresh() {
             let x = self.shared.checked.get(t);
             if x != 0 && x >> 32 == 0 {
                 if let Some(v) = self.open_fact(t, x as u32 - 1, env)? {
@@ -10731,13 +10972,14 @@ impl Worker {
     /// same; typing survives the environment's growth): it is inferred
     /// without checking. Equation lemmas `f xs = b` state both (`@Eq B ..`).
     fn open_fact(&mut self, t: u32, row: u32, env: u32) -> R<Option<V>> {
-        let c = &self.env.consts[row as usize];
+        let c = &self.ci(row);
         if c.decl >= self.cur_decl {
             return Ok(None);
         }
         let CKind::Defn { value, safety: 0, .. } = c.kind else {
             return Ok(None);
         };
+        let value = value.open(&self.tr, row, P_VALUE);
         for &p in c.lparams.iter() {
             if !self.cur_lparams.contains(&self.env.canon(p)) {
                 return Ok(None);
@@ -10758,6 +11000,9 @@ impl Worker {
             p = self.tb(p);
         }
         if (lam_ok && a == t) || (pi_ok && ty == t) {
+            // Kompot: the subterm is not checked because definition `row`
+            // was checked in another declaration
+            self.tr.uncarryable("open fact");
             return Ok(Some(self.infer(t, env, 0, false)?));
         }
         Ok(None)
@@ -10834,12 +11079,17 @@ impl Worker {
         let (first, _) = self.env.decl_rows[d as usize];
         // quotient, inductive groups, unsafe and partial declarations run in
         // the scratch arena (see STATUS.md, milestone 10)
-        let scratch = match &self.consts[first as usize].kind {
+        let scratch = match &self.ci(first).kind {
             CKind::Axiom { unsafe_ } | CKind::Opaque { unsafe_, .. } => *unsafe_,
             CKind::Defn { safety, .. } => *safety != 0,
             CKind::Thm { .. } => false,
             _ => true,
         };
+        if self.sess_len > 1 && !scratch {
+            // Kompot: the session's tables hold work of other declarations
+            // (a scratch declaration runs in emptied tables)
+            self.tr.uncarryable("session tables (sess_len > 1)");
+        }
         if scratch {
             self.enter_scratch();
         }
@@ -10862,13 +11112,101 @@ impl Worker {
         })
     }
 
+    /// Trap (`--kompot-trap`, the sample of `--drink`): the constants
+    /// named in terms `roots` of the declaration's own records are implicit
+    /// reads of their sig (Kompot section 6), allowed.
+    fn trap_implicit(&self, roots: &[u32]) {
+        if !self.tr.trapping.get() {
+            return;
+        }
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+        let mut st: Vec<u32> = roots.to_vec();
+        let named = |n: u32| {
+            let r = self.row_of(n);
+            if r != NONE {
+                self.tr.allow_sig(r);
+            }
+        };
+        while let Some(t) = st.pop() {
+            if t == NONE || !seen.insert(t) {
+                continue;
+            }
+            let k = self.tk(t);
+            if k == CONST {
+                named(self.ta(t));
+            } else if k == PROJ {
+                named(self.proj_name(t));
+                st.push(self.ta(t));
+            } else if k == APP || is_lam(k) || is_pi(k) {
+                st.push(self.ta(t));
+                st.push(self.tb(t));
+            } else if k == LET {
+                st.push(self.ta(t));
+                st.push(self.tb(t));
+                st.push(self.let_body(t));
+            }
+        }
+    }
+
     fn check_decl_in(&mut self, d: u32) -> R<()> {
         let env = self.env;
         if env.decl_dup_params[d as usize] {
             return reject("universe parameters named twice");
         }
         let (first, _n) = env.decl_rows[d as usize];
-        let c = &env.consts[first as usize];
+        if self.tr.trapping.get() {
+            // the types of the declaration's constants, and the values in MAIN
+            let (f, n) = env.decl_rows[d as usize];
+            let mut roots = Vec::new();
+            for r in f..f + n {
+                let c = env.consts.untraced(r);
+                roots.push(c.ty);
+                match c.kind {
+                    // the declaration's own values: reads of its own rows
+                    // record nothing (Tracer::read_slow), peek says so
+                    CKind::Defn { value, .. } | CKind::Opaque { value, .. } => roots.push(value.peek()),
+                    CKind::Thm { value, .. } => {
+                        if let ThmVal::Main(v) = value.peek() {
+                            roots.push(v)
+                        }
+                    }
+                    CKind::Induct { ref all, ref ctors, .. } => {
+                        for &x in all.iter().chain(ctors.iter()) {
+                            let r = self.row_of(x);
+                            if r != NONE {
+                                self.tr.allow_sig(r);
+                            }
+                        }
+                    }
+                    CKind::Ctor { induct, .. } => {
+                        let r = self.row_of(induct);
+                        if r != NONE {
+                            self.tr.allow_sig(r);
+                        }
+                    }
+                    CKind::Rec { ref all, ref rules, .. } => {
+                        for &x in all.iter() {
+                            let r = self.row_of(x);
+                            if r != NONE {
+                                self.tr.allow_sig(r);
+                            }
+                        }
+                        // rules held out of the row (env.rs) are its own record too
+                        let rules = env.rec_rules_held_own(r).unwrap_or(&rules[..]);
+                        for &(cn, _, rhs) in rules.iter() {
+                            let r = self.row_of(cn);
+                            if r != NONE {
+                                self.tr.allow_sig(r);
+                            }
+                            roots.push(rhs);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.trap_implicit(&roots);
+        }
+        let c = &self.ci(first);
         match &c.kind {
             CKind::Axiom { unsafe_ } => {
                 self.setup_decl(first, if *unsafe_ { 1 } else { 0 });
@@ -10876,6 +11214,7 @@ impl Worker {
                 self.check_type(c.ty)?;
             }
             CKind::Defn { value, safety, .. } => {
+                let value = &value.open(&self.tr, first, P_VALUE);
                 self.setup_decl(first, *safety);
                 self.p1_active = 3 > 0;
                 self.check_type(c.ty)?;
@@ -10888,6 +11227,7 @@ impl Worker {
                 }
             }
             CKind::Opaque { value, unsafe_, .. } => {
+                let value = &value.open(&self.tr, first, P_VALUE);
                 self.setup_decl(first, if *unsafe_ { 1 } else { 0 });
                 self.p1_active = 3 > 0;
                 self.check_type(c.ty)?;
@@ -10896,7 +11236,7 @@ impl Worker {
             CKind::Thm { value, .. } => {
                 self.setup_decl(first, 0);
                 self.p1_active = 3 > 0;
-                let val = match value {
+                let val = match &value.open(&self.tr, first, P_VALUE) {
                     ThmVal::Main(v) => *v,
                     ThmVal::Block(bi) => match self.block_roots.get(bi) {
                         // decoded already in this session (a block shared
@@ -10912,6 +11252,8 @@ impl Worker {
                         }
                     },
                 };
+                // the proof block's terms are the declaration's own records too
+                self.trap_implicit(&[val]);
                 self.check_type(c.ty)?;
                 let tv = self.eval(c.ty, EMPTY, 0)?;
                 if !self.is_prop_type(tv)? {
