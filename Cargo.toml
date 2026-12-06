@@ -2,6 +2,8 @@
 name = "gruszka"
 version = "0.2.8"
 edition = "2024"
+# src/lib.rs is the checker of kernels/plain and kernels/trace, not this package's
+autolib = false
 description = "A Lean 4 kernel: normalization by evaluation over Susz exports"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jasisz/gruszka"
@@ -11,19 +13,20 @@ categories = ["mathematics", "command-line-utilities"]
 exclude = ["data/", "tests/", "target-knobs/", "arena-draft/", "STATUS.md"]
 
 [dependencies]
-susz = { version = "0.5.0", features = ["mmap"] }
-num-bigint = "0.4"
-num-traits = "0.2"
-num-integer = "0.1"
-rustc-hash = "2"
-smallvec = { version = "1", features = ["union"] }
+# the checker, built twice from src/lib.rs (src/main.rs picks one per run)
+gruszka-plain = { path = "kernels/plain" }
+gruszka-trace = { path = "kernels/trace" }
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [features]
 default = ["mimalloc"]
-cnt = []
+mimalloc = ["dep:mimalloc", "gruszka-plain/mimalloc", "gruszka-trace/mimalloc"]
+cnt = ["gruszka-plain/cnt", "gruszka-trace/cnt"]
 # milestone 15: configuration switches (SK_*) read at start; off: defaults as constants
-knobs = []
+knobs = ["gruszka-plain/knobs", "gruszka-trace/knobs"]
+
+[workspace]
+members = ["kernels/plain", "kernels/trace"]
 
 [profile.release]
 codegen-units = 1

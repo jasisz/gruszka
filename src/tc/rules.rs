@@ -209,7 +209,7 @@ impl Worker {
             return Ok(None);
         }
         let Some(args) = self.app_args(spine) else { return Ok(None) };
-        if !self.visible(row) || self.ll_get(llr).len() != self.consts[row as usize].lparams.len() {
+        if !self.visible(row) || self.ll_get(llr).len() != self.ci(row).lparams.len() {
             return Ok(None);
         }
         let key = (row, llr);
@@ -253,7 +253,7 @@ impl Worker {
                 if !self.defeq(x, u)? {
                     let (wx, wu) = (self.whnf(x)?, self.whnf(u)?);
                     eprintln!("RULECHECK state {}\n  fired {}\n  unfold {}\n  whnf fired {}\n  whnf unfold {}", self.vshow(c, 6), self.vshow(x, 6), self.vshow(u, 6), self.vshow(wx, 6), self.vshow(wu, 6));
-                    panic!("derived rule of {} disagrees with its unfolding", self.env.name_str(self.consts[row as usize].name));
+                    panic!("derived rule of {} disagrees with its unfolding", self.env.name_str(self.env.consts.name(row)));
                 }
             }
         }
@@ -296,12 +296,13 @@ impl Worker {
             return f & SH_RULE_SOME != 0;
         }
         let r = self.rule_cand_of(row, 0);
-        self.shared.shape[row as usize].fetch_or(SH_RULE_KNOWN | if r { SH_RULE_SOME } else { 0 }, Ordering::Relaxed);
+        self.ks_or(row, SH_RULE_KNOWN | if r { SH_RULE_SOME } else { 0 });
         r
     }
     fn rule_cand_of(&mut self, row: u32, depth: u32) -> bool {
-        let CKind::Defn { value, safety: 0, .. } = self.consts[row as usize].kind else { return false };
-        if value >= self.mlen || self.env.nat_op[row as usize] != 0 || self.cases_shape(row).is_some() {
+        let CKind::Defn { value, safety: 0, .. } = self.ci(row).kind else { return false };
+        let value = value.open(&self.tr, row, P_VALUE);
+        if value >= self.mlen || self.env.nat_op(&self.tr, row) != 0 || self.cases_shape(row).is_some() {
             return false;
         }
         let (n, b) = self.lams(value);
@@ -338,7 +339,7 @@ impl Worker {
         if c == NONE {
             return false;
         }
-        match self.consts[c as usize].kind {
+        match self.ci(c).kind {
             CKind::Rec { .. } => true,
             CKind::Defn { .. } => {
                 if self.cases_shape(c).is_some() {
@@ -383,7 +384,8 @@ impl Worker {
             self.rl.state.insert(key, Hot::Count(0));
             return Ok(Hot::Count(0));
         }
-        let CKind::Defn { value, .. } = self.consts[row as usize].kind else { return Ok(Hot::Never) };
+        let CKind::Defn { value, .. } = self.ci(row).kind else { return Ok(Hot::Never) };
+        let value = value.open(&self.tr, row, P_VALUE);
         let (arity, _) = self.lams(value);
         self.rl.state.insert(key, Hot::Never);
         let (n0, b0, t0, l0) = (self.rl.nodes.len(), self.rl.branches.len(), self.rl.tn.len(), self.rl.tel.len());
@@ -446,7 +448,7 @@ impl Worker {
                 Node::Split { slot, len, .. } => format!("split#{slot}/{len}"),
                 Node::Eta { slot, .. } => format!("eta#{slot}"),
             }).collect();
-            eprintln!("RULE {} arity {arity} unfolds {unfolds} forms {forms} ticks {spent}: {}", self.env.name_str(self.consts[row as usize].name), leaves.join(" | "));
+            eprintln!("RULE {} arity {arity} unfolds {unfolds} forms {forms} ticks {spent}: {}", self.env.name_str(self.env.consts.name(row)), leaves.join(" | "));
         }
         self.rl.rules.push(Rule { arity: arity as u16, root: root.unwrap() });
         let h = Hot::Rule(self.rl.rules.len() as u32 - 1);
@@ -501,7 +503,7 @@ impl Worker {
                 // before the stop (the stuck form saves nothing and makes
                 // the call's values otherwise: CFSG's ch40261_j3 ran ~4600
                 // s instead of 7)
-                if self.rl.nat_stopped && !self.const_head(r).is_some_and(|(row, _, _)| self.env.nat_op[row as usize] != 0) {
+                if self.rl.nat_stopped && !self.const_head(r).is_some_and(|(row, _, _)| self.env.nat_op(&self.tr, row) != 0) {
                     self.rl.nat_unfolded = true;
                 }
                 let t = self.rule_tmpl_root(r, slots)?;
@@ -509,7 +511,7 @@ impl Worker {
             }};
         }
         let Some((s, rrow, rllr, eta)) = split else { leaf!() };
-        let CKind::Rec { rules, .. } = &self.env.consts[rrow as usize].kind else { leaf!() };
+        let CKind::Rec { rules, .. } = &self.rci(rrow).kind else { leaf!() };
         let rules: SmallVec<[u32; 8]> = rules.iter().map(|r| r.0).collect();
         // renovation: a flagged recursor without rules never reduces (no
         // large elimination, lean4#16595); a split would wait on nothing
@@ -525,8 +527,8 @@ impl Worker {
             if crow == NONE || !self.visible(crow) {
                 leaf!();
             }
-            let CKind::Ctor { nparams, nfields, .. } = self.consts[crow as usize].kind else { leaf!() };
-            let nl = self.consts[crow as usize].lparams.len();
+            let CKind::Ctor { nparams, nfields, .. } = self.ci(crow).kind else { leaf!() };
+            let nl = self.ci(crow).lparams.len();
             let cl = match rl.len() {
                 n if n == nl => self.ll_intern(&rl),
                 n if n == nl + 1 => self.ll_intern(&rl[1..]),
@@ -625,13 +627,13 @@ impl Worker {
         let mut r = r;
         for _ in 0..BLOCKER_DEPTH {
             let Some((row, llr, spine)) = self.const_head(r) else { return Ok(None) };
-            let CKind::Rec { nparams, nindices, nmotives, nminors, k, .. } = self.consts[row as usize].kind else { return Ok(None) };
+            let CKind::Rec { nparams, nindices, nmotives, nminors, k, .. } = self.ci(row).kind else { return Ok(None) };
             let mi = (nparams + nmotives + nminors + nindices) as usize;
             let elims = self.spine_in(spine);
             if elims.len() <= mi || elims[..=mi].iter().any(|&e| e & PROJ_BIT != 0) {
                 return Ok(None);
             }
-            if self.ll_get(llr).len() != self.consts[row as usize].lparams.len() {
+            if self.ll_get(llr).len() != self.ci(row).lparams.len() {
                 return Ok(None);
             }
             // every recursor of the chain, not only the innermost: an outer
@@ -641,7 +643,7 @@ impl Worker {
             if k {
                 return Ok(None);
             }
-            let Some(&ind) = self.env.rec_major.get(&row) else { return Ok(None) };
+            let Some(ind) = self.env.rec_major(&self.tr, row) else { return Ok(None) };
             let irow = self.env.known_row(ind);
             if irow == NONE || !self.visible(irow) {
                 return Ok(None);
@@ -831,8 +833,8 @@ impl Worker {
         if let Val::Lit(i) = self.val(w) {
             let k = self.env.known;
             let (canon, pred) = match self.lit(i) {
-                LitVal::Nat(n) if n.is_zero() => (k.nat_zero, None),
-                LitVal::Nat(n) => (k.nat_succ, Some(n - 1u32)),
+                LitVal::Nat(n) if n.is_zero() => (1u32, None),
+                LitVal::Nat(n) => (2u32, Some(n - 1u32)),
                 LitVal::Str(s) => {
                     let s = s.clone();
                     match self.str_lit_expand(&s)? {
@@ -844,10 +846,11 @@ impl Worker {
                     }
                 }
             };
-            if self.known_visible(canon) == NONE {
+            if self.kvis(canon) == NONE {
                 self.known_missing();
                 return Ok(None);
             }
+            let canon = self.env.builtin_canon[canon as usize];
             for b in start..start + len as u32 {
                 let br = self.rl.branches[b as usize];
                 if br.canon == canon {
@@ -925,7 +928,7 @@ impl Worker {
         match self.rl.tn[t as usize] {
             Tn::Slot(s) => format!("${s}"),
             Tn::Hole => "_".into(),
-            Tn::Const(r, _) => self.env.name_str(self.consts[r as usize].name).to_string(),
+            Tn::Const(r, _) => self.env.name_str(self.env.consts.name(r)).to_string(),
             Tn::Sort(_) => "Sort".into(),
             Tn::Nat(k) => format!("{k}"),
             Tn::Lit(i) => format!("lit{i}"),

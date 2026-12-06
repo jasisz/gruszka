@@ -732,9 +732,9 @@ pub enum CKind {
     /// safety: 0 safe, 1 unsafe, 2 partial
     // (the `all` lists of definitions, theorems and opaques are not kept:
     // nothing read them, and every theorem allocated one)
-    Defn { value: u32, hint: Hint, safety: u8 },
-    Thm { value: ThmVal },
-    Opaque { value: u32, unsafe_: bool },
+    Defn { value: Sealed<u32>, hint: Sealed<Hint>, safety: u8 },
+    Thm { value: Sealed<ThmVal> },
+    Opaque { value: Sealed<u32>, unsafe_: bool },
     Quot { kind: u8 },
     Induct {
         nparams: u32,
@@ -791,6 +791,405 @@ impl ConstInfo {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Kompot traces (docs/kompot.md of the susz crate, sections 5, 6, 8.1)
+
+/// Traces are recorded only by the checker built with the tracer
+/// (`gruszka_trace`, kernels/trace); in the plain one every recording test
+/// is a constant false.
+pub const KOMPOT: bool = cfg!(gruszka_trace);
+
+/// Parts of a constant a check reads: its `sig` (everything but the value
+/// and the hints), its `value`, its `hints`.
+pub const P_SIG: u8 = 0;
+pub const P_VALUE: u8 = 1;
+pub const P_HINTS: u8 = 2;
+
+/// A part of a constant only a check's `Tracer` opens (`open`): a read of a
+/// value or of hints that bypasses the trace does not compile. `peek` is
+/// for the loader and for reports outside a check.
+#[derive(Clone, Copy, Debug)]
+pub struct Sealed<T: Copy>(T);
+impl<T: Copy> Sealed<T> {
+    #[inline(always)]
+    pub fn open(self, tr: &Tracer, row: u32, part: u8) -> T {
+        tr.read(row, part);
+        self.0
+    }
+    /// Outside a check only (reports, the loader).
+    pub fn peek(self) -> T {
+        self.0
+    }
+}
+
+/// What one declaration's check read, as Kompot's TRACES has it.
+#[derive(Default, Clone, Debug)]
+pub struct Trace {
+    pub uncarryable: bool,
+    /// `const << 2 | part`, sorted, no duplicates
+    pub reads: Vec<u64>,
+    /// indexes into `BUILTINS`, sorted, no duplicates
+    pub absent: Vec<u32>,
+}
+
+#[derive(Default)]
+struct TraceBuf {
+    /// per row: the parts read in this declaration
+    mask: Vec<u8>,
+    touched: Vec<u32>,
+    absent: Vec<u32>,
+    uncarryable: bool,
+    /// the rows the declaration itself declares
+    own: (u32, u32),
+    /// the trap (`--kompot-trap`, the sample of `--drink`): the parts
+    /// this declaration may read, bit per part, per row; a read of any other
+    /// part ends the process, a constant without its `sig` bit is invisible
+    allow: Vec<u8>,
+    allow_rows: Vec<u32>,
+}
+
+/// A worker's recorder of the reads of the declaration it checks. Off, a
+/// read costs one test of `on`. A worker is one thread: the buffer is
+/// written through `&self` (reads happen inside `&self` methods). Without
+/// the tracer (the plain checker) it is the zero-sized `Tracer` below.
+#[cfg(gruszka_trace)]
+/// Kompot: `Shared`'s per-row tables for one declaration (while tracing)
+#[derive(Default)]
+pub struct KLocal {
+    pub explicit: FxHashMap<u32, u64>,
+    pub abbr: FxHashMap<u32, u8>,
+    pub shape: FxHashMap<u32, u8>,
+    pub unused: FxHashMap<u32, (u8, u64)>,
+}
+
+#[cfg(gruszka_trace)]
+pub struct Tracer {
+    /// the declaration's own copies of `Shared`'s per-row tables
+    pub local: KLocal,
+    /// test knob `GRUSZKA_KOMPOT_TEST_SHARED=guard:N|flag:N` (part of
+    /// `settings` as every GRUSZKA_* variable): declaration N reports work
+    /// of another declaration through the guard, or sets the flag past it
+    pub ktest: Option<(bool, u32)>,
+    /// a trap is set for the declaration being checked
+    pub trapping: std::cell::Cell<bool>,
+    buf: std::cell::UnsafeCell<TraceBuf>,
+    names: Option<&'static Env<'static>>,
+}
+#[cfg(gruszka_trace)]
+unsafe impl Send for Tracer {}
+
+/// In the plain checker (no `gruszka_trace`): nothing to record, every method a no-op,
+/// no field in the worker (the plain build's hot paths as before Kompot).
+#[cfg(not(gruszka_trace))]
+pub struct Tracer {
+    pub trapping: NoTrap,
+}
+#[cfg(not(gruszka_trace))]
+pub struct NoTrap;
+#[cfg(not(gruszka_trace))]
+impl NoTrap {
+    #[inline(always)]
+    pub fn get(&self) -> bool {
+        false
+    }
+}
+#[cfg(not(gruszka_trace))]
+impl Tracer {
+    #[inline(always)]
+    pub fn on(&self) -> bool {
+        false
+    }
+    pub fn new(_on: bool, _rows: usize, _env: &'static Env<'static>) -> Tracer {
+        Tracer { trapping: NoTrap }
+    }
+    #[inline(always)]
+    pub fn read(&self, _row: u32, _part: u8) {}
+    #[inline(always)]
+    pub fn builtin(&self, _row: u32) {}
+    #[inline(always)]
+    pub fn allow_sig(&self, _row: u32) {}
+    #[inline(always)]
+    pub fn absent(&self, _builtin: u32) {}
+    #[inline(always)]
+    pub fn uncarryable(&self, _site: &'static str) {}
+    #[inline(always)]
+    pub fn uncarryable_unguarded(&self) {}
+    #[inline(always)]
+    pub fn is_uncarryable(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    pub fn begin(&self, _first: u32, _n: u32, _trap: Option<&[u64]>) {}
+    pub fn take(&self) -> Trace {
+        Trace::default()
+    }
+}
+
+#[cfg(gruszka_trace)]
+impl Tracer {
+    /// Recording: always, in the checker built with the tracer
+    #[inline(always)]
+    pub fn on(&self) -> bool {
+        true
+    }
+    pub fn new(_on: bool, rows: usize, env: &'static Env<'static>) -> Tracer {
+        let buf = TraceBuf { mask: vec![0; rows], ..Default::default() };
+        let ktest = std::env::var("GRUSZKA_KOMPOT_TEST_SHARED").ok().and_then(|v| {
+            let (m, n) = v.split_once(':')?;
+            Some((m == "guard", n.parse().ok()?))
+        });
+        Tracer { local: KLocal::default(), ktest, trapping: std::cell::Cell::new(false), buf: std::cell::UnsafeCell::new(buf), names: Some(env) }
+    }
+    #[allow(clippy::mut_from_ref)]
+    fn b(&self) -> &mut TraceBuf {
+        // one thread, and no reference into the buffer outlives a call
+        unsafe { &mut *self.buf.get() }
+    }
+    /// A read of `part` of constant `row`. Kompot draft 9: a `sig` read
+    /// is not recorded (`carry` derives it, the closure of section 6.1),
+    /// only checked against the trap; a `value` or `hints` read is
+    /// recorded. A built-in found by name records its sig (`builtin`).
+    #[inline(always)]
+    pub fn read(&self, row: u32, part: u8) {
+        if part == P_SIG {
+            if self.trapping.get() {
+                self.sig_trap(row);
+            }
+        } else {
+            self.read_slow(row, part);
+        }
+    }
+    /// A built-in name found (not taken from a held term, or a rule that
+    /// fires by the constant's name): a recorded read of its sig.
+    #[inline(always)]
+    pub fn builtin(&self, row: u32) {
+        self.read_slow(row, P_SIG);
+    }
+    #[inline(never)]
+    fn sig_trap(&self, row: u32) {
+        let b = self.b();
+        if row >= b.own.0 && row < b.own.1 {
+            return;
+        }
+        if b.allow[row as usize] & 1 == 0 {
+            self.trap_fail(row, P_SIG);
+        }
+    }
+    #[inline(never)]
+    fn read_slow(&self, row: u32, part: u8) {
+        let b = self.b();
+        if row >= b.own.0 && row < b.own.1 {
+            return;
+        }
+        // a value or hints read implies the sig
+        let bits = (1u8 << part) | 1;
+        if self.trapping.get() && b.allow[row as usize] & bits != bits {
+            self.trap_fail(row, part);
+        }
+        let m = &mut b.mask[row as usize];
+        if *m == 0 {
+            b.touched.push(row);
+        }
+        *m |= bits;
+    }
+    #[cold]
+    fn trap_fail(&self, row: u32, part: u8) -> ! {
+        let name = self.names.map(|e| e.name_str(e.consts.name(row))).unwrap_or_default();
+        let p = ["sig", "value", "hints"][part as usize];
+        let own = self.names.map(|e| e.name_str(e.consts.name(self.b().own.0))).unwrap_or_default();
+        println!("kompot trap: {own}: a read of {p} of {name} (row {row}) outside the trace");
+        if std::env::var_os("KOMPOT_BACKTRACE").is_some() {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        }
+        std::process::exit(3)
+    }
+    /// Trap: constant `row` is named in the declaration's own records (an
+    /// implicit read of its sig, Kompot section 6): its sig may be read.
+    pub fn allow_sig(&self, row: u32) {
+        if self.trapping.get() {
+            let b = self.b();
+            if b.allow[row as usize] == 0 {
+                b.allow_rows.push(row);
+            }
+            b.allow[row as usize] |= 1;
+        }
+    }
+    /// A built-in name looked up and not declared before the declaration.
+    pub fn absent(&self, builtin: u32) {
+        if self.on() {
+            let b = self.b();
+            if !b.absent.contains(&builtin) {
+                b.absent.push(builtin);
+            }
+        }
+    }
+    /// The check used work done for another declaration (`site` names
+    /// it). Recording means `--brew`, `--drink` or `--kompot-trap`, in which
+    /// every declaration is checked on its own (Kompot 0, section 6,
+    /// Uncarryable): there the shared work is never consulted, and a hit is
+    /// a broken rule, so the run fails at once and writes no Kompot file.
+    /// Off, nothing is recorded (a plain run writes no file).
+    pub fn uncarryable(&self, site: &'static str) {
+        if self.on() {
+            self.b().uncarryable = true;
+            self.shared_work_fail(site);
+        }
+    }
+    #[cold]
+    fn shared_work_fail(&self, site: &'static str) -> ! {
+        let own = self.names.map(|e| e.name_str(e.consts.name(self.b().own.0))).unwrap_or_default();
+        eprintln!("kompot: {own}: the check used work of another declaration ({site}), which --brew rules out; no Kompot file written");
+        println!("declined: kompot: {own} used work of another declaration ({site}); no Kompot file written");
+        std::process::exit(2)
+    }
+    /// Test only (`GRUSZKA_KOMPOT_TEST_SHARED=flag:N`): the flag set as a
+    /// missed guard would leave it, for the check before writing the file.
+    pub fn uncarryable_unguarded(&self) {
+        if self.on() {
+            self.b().uncarryable = true;
+        }
+    }
+    pub fn is_uncarryable(&self) -> bool {
+        self.on() && self.b().uncarryable
+    }
+    /// A new declaration, declaring rows [first, first + n); with `trap`,
+    /// the read entries (`const << 2 | part`) it may read: a carried
+    /// trace, its closure materialized (`susz kompot carry`). Any read of
+    /// a row makes the sig of every row of its declaration visible (a
+    /// block's members share their sig, Kompot section 6.1); value and
+    /// hints only of the rows listed.
+    pub fn begin(&self, first: u32, n: u32, trap: Option<&[u64]>) {
+        if self.on() {
+            let b = self.b();
+            for &r in &b.allow_rows {
+                b.allow[r as usize] = 0;
+            }
+            b.allow_rows.clear();
+            self.trapping.set(trap.is_some());
+            if let Some(es) = trap {
+                if b.allow.is_empty() {
+                    b.allow = vec![0; b.mask.len()];
+                }
+                let env = self.names.expect("a tracer has its Env");
+                for &e in es {
+                    let (r, p) = ((e >> 2) as usize, (e & 3) as u8);
+                    if r < b.allow.len() && p < 3 {
+                        if b.allow[r] == 0 {
+                            b.allow_rows.push(r as u32);
+                        }
+                        b.allow[r] |= 1 << p | 1;
+                        let (f, k) = env.decl_rows[env.consts.decl(r as u32) as usize];
+                        for x in f..f + k {
+                            if b.allow[x as usize] == 0 {
+                                b.allow_rows.push(x);
+                            }
+                            b.allow[x as usize] |= 1;
+                        }
+                    }
+                }
+            }
+            for &r in &b.touched {
+                b.mask[r as usize] = 0;
+            }
+            b.touched.clear();
+            b.absent.clear();
+            b.uncarryable = false;
+            b.own = (first, first + n);
+        }
+    }
+    /// The trace of the declaration begun last (reads appended through every
+    /// attempt, retry and rollback: nothing is taken back).
+    pub fn take(&self) -> Trace {
+        let b = self.b();
+        let mut reads: Vec<u64> = Vec::with_capacity(b.touched.len() * 2);
+        for &r in &b.touched {
+            let m = b.mask[r as usize];
+            for p in 0..3u64 {
+                if m >> p & 1 != 0 {
+                    reads.push((r as u64) << 2 | p);
+                }
+            }
+        }
+        reads.sort_unstable();
+        let mut absent = b.absent.clone();
+        absent.sort_unstable();
+        Trace { uncarryable: b.uncarryable, reads, absent }
+    }
+}
+
+/// A worker's copy of the constants table's slice (one load to a row, as
+/// the plain `&[ConstInfo]` it replaced), with the accessors of `Consts`.
+#[derive(Clone, Copy)]
+pub struct ConstsRef(&'static [ConstInfo]);
+impl ConstsRef {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline(always)]
+    pub fn get(&self, tr: &Tracer, row: u32) -> &'static ConstInfo {
+        tr.read(row, P_SIG);
+        &self.0[row as usize]
+    }
+    #[inline(always)]
+    pub fn name(&self, row: u32) -> u32 {
+        self.0[row as usize].name
+    }
+    #[inline(always)]
+    pub fn decl(&self, row: u32) -> u32 {
+        self.0[row as usize].decl
+    }
+    #[inline(always)]
+    pub fn group(&self, row: u32) -> u8 {
+        self.0[row as usize].group
+    }
+    /// Outside a check only (reports).
+    pub fn iter_untraced(&self) -> std::slice::Iter<'static, ConstInfo> {
+        self.0.iter()
+    }
+    /// Outside a check only (the loader, reports, planning).
+    pub fn untraced(&self, row: u32) -> &'static ConstInfo {
+        &self.0[row as usize]
+    }
+}
+
+/// The constants table, read in a check only through a `Tracer`: `get`
+/// records a read of the row's `sig`. A row's name, declaration and group
+/// (its identity and place in the file) are not content.
+pub struct Consts(Vec<ConstInfo>);
+impl Consts {
+    pub fn view(&'static self) -> ConstsRef {
+        ConstsRef(&self.0)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline(always)]
+    pub fn get(&self, tr: &Tracer, row: u32) -> &ConstInfo {
+        tr.read(row, P_SIG);
+        &self.0[row as usize]
+    }
+    #[inline(always)]
+    pub fn name(&self, row: u32) -> u32 {
+        self.0[row as usize].name
+    }
+    #[inline(always)]
+    pub fn decl(&self, row: u32) -> u32 {
+        self.0[row as usize].decl
+    }
+    #[inline(always)]
+    pub fn group(&self, row: u32) -> u8 {
+        self.0[row as usize].group
+    }
+    /// Outside a check only (reports).
+    pub fn iter_untraced(&self) -> std::slice::Iter<'_, ConstInfo> {
+        self.0.iter()
+    }
+    /// Outside a check only (the loader, reports, planning).
+    pub fn untraced(&self, row: u32) -> &ConstInfo {
+        &self.0[row as usize]
+    }
+}
+
 fn u(x: u64) -> u32 {
     u32::try_from(x).unwrap_or(u32::MAX)
 }
@@ -827,6 +1226,54 @@ pub struct Known {
 
 pub const NONE: u32 = u32::MAX;
 
+/// Every constant name the kernel looks up by name, for Kompot's PRODUCER
+/// `builtins`: `Known` (and its Nat operations, `NAT_OPS`), the parameter
+/// annotations an inductive type's check strips (induct.rs), and the
+/// quotient package's own names and types (quot.rs: Quot, Eq). Keep in step
+/// with those lookups. Universe parameter names (`u`, `u_1`, ... in a
+/// recursor's check) are looked up by name too but are not constants.
+pub const BUILTINS: &[&[&str]] = &[
+    &["Nat"],
+    &["Nat", "zero"],
+    &["Nat", "succ"],
+    &["Nat", "add"],
+    &["Nat", "sub"],
+    &["Nat", "mul"],
+    &["Nat", "div"],
+    &["Nat", "mod"],
+    &["Nat", "gcd"],
+    &["Nat", "beq"],
+    &["Nat", "ble"],
+    &["Nat", "land"],
+    &["Nat", "lor"],
+    &["Nat", "xor"],
+    &["Nat", "shiftLeft"],
+    &["Nat", "shiftRight"],
+    &["Nat", "pow"],
+    &["String"],
+    &["String", "ofList"],
+    &["List"],
+    &["List", "nil"],
+    &["List", "cons"],
+    &["Char"],
+    &["Char", "ofNat"],
+    &["Bool", "true"],
+    &["Bool", "false"],
+    &["Eq"],
+    &["Eq", "refl"],
+    &["Quot"],
+    &["Quot", "mk"],
+    &["Quot", "lift"],
+    &["Quot", "ind"],
+    &["outParam"],
+    &["semiOutParam"],
+    &["optParam"],
+    &["autoParam"],
+];
+
+/// `nat_op` table: a Nat operation's name on a constant with universe
+/// parameters (no operation; its sig says so).
+const NAT_LEVELLED: u8 = 255;
 pub const NAT_OPS: [&str; 14] =
     ["add", "sub", "mul", "div", "mod", "gcd", "beq", "ble", "land", "lor", "xor", "shiftLeft", "shiftRight", "pow"];
 
@@ -846,7 +1293,7 @@ pub struct Env<'f> {
     pub ll_canon: FxHashMap<Box<[u32]>, u32>,
     /// File level id to global level id.
     pub lvl_map: Vec<u32>,
-    pub consts: Vec<ConstInfo>,
+    pub consts: Consts,
     /// Raw name id to constant row (`NONE`).
     pub row_of_name: Vec<u32>,
     /// Declaration index to its first row and number of rows.
@@ -859,11 +1306,11 @@ pub struct Env<'f> {
     /// 27: a dense vector, was a hash map)
     pub row_of_canon: Vec<u32>,
     /// Recursor rows: the inductive of the major premise (canonical name), if found.
-    pub rec_major: FxHashMap<u32, u32>,
+    rec_major: FxHashMap<u32, u32>,
     /// Per row: 1 + index into NAT_OPS, 100 Nat.succ, 0 other (Lean's
     /// kernel computes these on literals and nothing else: Nat.log2 and the
     /// rest unfold from their definitions).
-    pub nat_op: Vec<u8>,
+    nat_op: Vec<u8>,
     /// The file's inductive types carry the flags of lean4export 3.2
     /// (every one of them: the reader rejects a file mixing flagged and
     /// unflagged blocks).
@@ -874,7 +1321,12 @@ pub struct Env<'f> {
     /// premise's inductive lacks `hasLargeElim`: a type without it has no
     /// rules, and an auxiliary recursor of a block with large elimination
     /// nested through such a type has rules that never fire.
-    pub rec_rules_held: FxHashMap<u32, Box<[(u32, u32, u32)]>>,
+    rec_rules_held: FxHashMap<u32, Box<[(u32, u32, u32)]>>,
+    /// Kompot: per held recursor row, the row of its major premise's
+    /// inductive whose hasLargeElim held the rules (NONE: not found)
+    held_by: FxHashMap<u32, u32>,
+    /// canonical ids of BUILTINS (NONE: not a name of the file)
+    pub builtin_canon: Vec<u32>,
 }
 
 impl<'f> Env<'f> {
@@ -894,6 +1346,61 @@ impl<'f> Env<'f> {
     }
     pub fn known_row(&self, canon: u32) -> u32 {
         self.row_of_canon.get(canon as usize).copied().unwrap_or(NONE)
+    }
+    /// `nat_op` of a row: nonzero only for a Nat operation without
+    /// universe parameters, which the check relies on (its sig).
+    /// A row with the name of a Nat operation and universe parameters
+    /// answers 0 from its sig, which is read just the same (NAT_LEVELLED).
+    #[inline(always)]
+    pub fn nat_op(&self, tr: &Tracer, row: u32) -> u8 {
+        let x = self.nat_op[row as usize];
+        // the plain checker's loader stores 0 for a levelled row
+        if KOMPOT && x != 0 {
+            // a rule by the constant's name
+            tr.builtin(row);
+            if x == NAT_LEVELLED {
+                return 0;
+            }
+        }
+        x
+    }
+    /// The inductive of a recursor's major premise (canonical name), found
+    /// in the recursor's type.
+    #[inline(always)]
+    pub fn rec_major(&self, tr: &Tracer, row: u32) -> Option<u32> {
+        tr.read(row, P_SIG);
+        self.rec_major.get(&row).copied()
+    }
+    /// A recursor's rules held out of its row: they depend on the major
+    /// premise's inductive (any block), whose sig is read.
+    pub fn rec_rules_held(&self, tr: &Tracer, row: u32) -> Option<&[(u32, u32, u32)]> {
+        if tr.on() {
+            tr.read(row, P_SIG);
+            if let Some(&m) = self.held_by.get(&row) {
+                tr.read(m, P_SIG);
+            }
+        }
+        self.rec_rules_held.get(&row).map(|b| &b[..])
+    }
+    /// The held rules of recursor `row` read as the declaration's own
+    /// record (the trap's implicit reads of its constructors and right-hand
+    /// sides): no read recorded, so for its own declaration only.
+    pub fn rec_rules_held_own(&self, row: u32) -> Option<&[(u32, u32, u32)]> {
+        self.rec_rules_held.get(&row).map(|b| &b[..])
+    }
+    /// The rules of recursor `row` as reduction sees them (its row's, which
+    /// are empty when held): they depend on the major premise's inductive.
+    pub fn rec_rules_dep(&self, tr: &Tracer, row: u32) {
+        if !tr.on() {
+            return;
+        }
+        if let Some(&m) = self.held_by.get(&row) {
+            tr.read(m, P_SIG);
+        }
+    }
+    /// Index into BUILTINS of a canonical name (u32::MAX: not a built-in).
+    pub fn builtin_index(&self, canon: u32) -> u32 {
+        self.builtin_canon.iter().position(|&c| c == canon && c != NONE).map_or(u32::MAX, |i| i as u32)
     }
 }
 
@@ -953,13 +1460,13 @@ impl<'a> Visit<'a> for Loader {
                     Hints::Abbrev => Hint::Abbrev,
                     Hints::Regular(n) => Hint::Regular(u(*n)),
                 };
-                push(head.name, params(head), head.ty, 3, CKind::Defn { value: *value, hint, safety: *safety })
+                push(head.name, params(head), head.ty, 3, CKind::Defn { value: Sealed(*value), hint: Sealed(hint), safety: *safety })
             }
             Decl::Thm { head, value, .. } => {
-                push(head.name, params(head), head.ty, 3, CKind::Thm { value: ThmVal::Main(*value) })
+                push(head.name, params(head), head.ty, 3, CKind::Thm { value: Sealed(ThmVal::Main(*value)) })
             }
             Decl::Opaque { head, value, is_unsafe, .. } => {
-                push(head.name, params(head), head.ty, 3, CKind::Opaque { value: *value, unsafe_: *is_unsafe })
+                push(head.name, params(head), head.ty, 3, CKind::Opaque { value: Sealed(*value), unsafe_: *is_unsafe })
             }
             Decl::Quot { head, kind } => {
                 push(head.name, params(head), head.ty, 3, CKind::Quot { kind: *kind })
@@ -967,7 +1474,7 @@ impl<'a> Visit<'a> for Loader {
             Decl::ThmBlock { head, block, .. } => {
                 let i = self.blocks.len() as u32 - 1;
                 debug_assert_eq!(self.blocks[i as usize], *block);
-                push(head.name, params(head), head.ty, 3, CKind::Thm { value: ThmVal::Block(i) })
+                push(head.name, params(head), head.ty, 3, CKind::Thm { value: Sealed(ThmVal::Block(i)) })
             }
             Decl::Inductive(ind) => {
                 for t in &ind.types {
@@ -1385,6 +1892,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
     debug_assert!(n_flagged == 0 || n_plain == 0, "susz let a file mix flagged and unflagged inductive blocks");
     let flagged = n_flagged > 0;
     let mut rec_rules_held = FxHashMap::default();
+    let mut held_by: FxHashMap<u32, u32> = FxHashMap::default();
     if flagged {
         // canonical name of every inductive type to its hasLargeElim
         let mut large_of: FxHashMap<u32, bool> = FxHashMap::default();
@@ -1402,6 +1910,12 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             if !large {
                 rec_rules_held.insert(i as u32, std::mem::take(rules));
             }
+            // Kompot: the rules of a recursor depend on its major premise's
+            // inductive (its hasLargeElim), declared in any block
+            let m = rec_major.get(&(i as u32)).and_then(|m| row_of_canon.get(*m as usize).copied()).unwrap_or(NONE);
+            if KOMPOT && m != NONE {
+                held_by.insert(i as u32, m);
+            }
         }
     }
     // Lean's reduce_nat compares the head with `mk_constant(Nat.add)`, a
@@ -1418,15 +1932,15 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
     known.nat_succ_lit = unlevelled(known.nat_succ);
     let mut nat_op = vec![0u8; ld.consts.len()];
     for (i, c) in ld.consts.iter().enumerate() {
-        if !c.lparams.is_empty() {
-            continue;
-        }
         let cn = st.name_canon[c.name as usize];
-        if let Some(j) = known.nat_ops.iter().position(|&x| x == cn && x != NONE) {
-            nat_op[i] = 1 + j as u8;
+        let x = if let Some(j) = known.nat_ops.iter().position(|&x| x == cn && x != NONE) {
+            1 + j as u8
         } else if cn == known.nat_succ && cn != NONE {
-            nat_op[i] = 100;
-        }
+            100
+        } else {
+            0
+        };
+        nat_op[i] = if x != 0 && !c.lparams.is_empty() { if KOMPOT { NAT_LEVELLED } else { 0 } } else { x };
     }
     // milestone 24s: the quotient package's names are reserved. Lean's
     // kernel adds Quot, Quot.mk, Quot.lift and Quot.ind together at the
@@ -1448,6 +1962,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
             }
         }
     }
+    let builtin_canon: Vec<u32> = BUILTINS.iter().map(|p| find(p)).collect();
     // the reader's list of proof blocks is `ld.blocks` again (decode_block
     // takes the block it decodes): one copy kept (Mathlib 24 MiB)
     st.blocks = Vec::new();
@@ -1462,7 +1977,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         lvl_intern,
         ll_canon,
         lvl_map,
-        consts: ld.consts,
+        consts: Consts(ld.consts),
         row_of_name,
         decl_rows: ld.decl_rows,
         decl_dup_params: decl_dup,
@@ -1472,5 +1987,7 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         rec_major,
         flagged,
         rec_rules_held,
+        held_by,
+        builtin_canon,
     })
 }

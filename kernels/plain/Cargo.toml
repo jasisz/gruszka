@@ -1,0 +1,27 @@
+[package]
+name = "gruszka-plain"
+version = "0.2.8"
+edition = "2024"
+publish = false
+description = "Gruszka's checker built without Kompot's tracer (src/lib.rs, shared)"
+
+[lib]
+path = "../../src/lib.rs"
+
+[dependencies]
+# Kompot is on susz's branch kompot (not on crates.io yet): a git
+# dependency on its commit until susz is released with it
+susz = { git = "https://github.com/jasisz/susz", rev = "bb8a40051be1827a34ad839829762f887811c372", features = ["mmap"] }
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+rustc-hash = "2"
+smallvec = { version = "1", features = ["union"] }
+
+[features]
+cnt = []
+knobs = []
+mimalloc = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gruszka_trace)'] }
