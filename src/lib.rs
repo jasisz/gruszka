@@ -372,6 +372,11 @@ fn flag_of(args: Vec<String>, flag: &str) -> (Option<String>, Vec<String>) {
 /// and debug assertions, then every SK_*, GRUSZKA_* and SUSZ_* environment
 /// variable set, sorted. A superset: some of them only print diagnostics,
 /// which costs nothing but a mismatch when settings are compared.
+/// Tests: `--drink` also derives every carried declaration's allow-list
+/// from the load's terms and from the file (susz's `FileSource`) and
+/// reports the mismatches. Not part of the settings (`kompot_settings`).
+const ALLOW_CHECK: &str = "GRUSZKA_KOMPOT_ALLOW_CHECK";
+
 fn kompot_settings() -> Vec<u8> {
     let mut feats = Vec::new();
     for (on, f) in [
@@ -387,6 +392,9 @@ fn kompot_settings() -> Vec<u8> {
     let mut vars: Vec<(String, String)> = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
         .filter(|(k, _)| ["SK_", "GRUSZKA_", "SUSZ_"].iter().any(|p| k.starts_with(p)))
+        // a cross-check of the allow-lists only, which changes no verdict
+        // and no trace: a K brewed without it is drunk with it
+        .filter(|(k, _)| k != ALLOW_CHECK)
         .collect();
     vars.sort();
     let mut s = format!("features={}\n", feats.join(","));
@@ -586,7 +594,7 @@ fn allow_lists(env: &env::Env, k: &susz::kompot::Kompot, ds: &[u32], workers: us
     );
     // GRUSZKA_KOMPOT_ALLOW_CHECK (tests): every carried declaration's
     // allow-list from the load's terms against the one from the file
-    if std::env::var_os("GRUSZKA_KOMPOT_ALLOW_CHECK").is_some() {
+    if std::env::var_os(ALLOW_CHECK).is_some() {
         let all: Vec<u32> = (0..k.outcomes.len() as u32)
             .filter(|&d| k.outcomes[d as usize] == susz::kompot::Outcome::Carried)
             .collect();
