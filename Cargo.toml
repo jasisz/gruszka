@@ -20,7 +20,7 @@ mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [dev-dependencies]
 # tests/kompot.rs packs and carries with the susz the kernels use
-susz = { path = "../../susz-kernel-parts", features = ["mmap"] }
+susz = { git = "https://github.com/jasisz/susz", rev = "92eddc1b57c2d8223965df1b5ce85603687a91a9", features = ["mmap"] }
 
 [features]
 default = ["mimalloc"]
