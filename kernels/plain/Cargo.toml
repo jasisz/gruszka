@@ -9,9 +9,9 @@ description = "Gruszka's checker built without Kompot's tracer (src/lib.rs, shar
 path = "../../src/lib.rs"
 
 [dependencies]
-# Kompot is on susz's branch kompot (not on crates.io yet): a git
-# dependency on its commit until susz is released with it
-susz = { git = "https://github.com/jasisz/susz", rev = "bb8a40051be1827a34ad839829762f887811c372", features = ["mmap"] }
+# Kompot is in susz main, not on crates.io yet: a git dependency on its
+# commit until susz is released with it (the trap's allow-lists, susz::allow)
+susz = { git = "https://github.com/jasisz/susz", rev = "92eddc1b57c2d8223965df1b5ce85603687a91a9", features = ["mmap"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
@@ -19,6 +19,8 @@ rustc-hash = "2"
 smallvec = { version = "1", features = ["union"] }
 
 [features]
+# tests only: GRUSZKA_KOMPOT_ALLOW_CHECK cross-checks the trap's allow-lists
+allow-check = []
 cnt = []
 knobs = []
 mimalloc = []

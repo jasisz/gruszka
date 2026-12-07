@@ -95,6 +95,7 @@ dependencies = [
  "gruszka-plain",
  "gruszka-trace",
  "mimalloc",
+ "susz",
 ]
 
 [[package]]
@@ -235,7 +236,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "susz"
 version = "0.5.1"
-source = "git+https://github.com/jasisz/susz?rev=bb8a40051be1827a34ad839829762f887811c372#bb8a40051be1827a34ad839829762f887811c372"
+source = "git+https://github.com/jasisz/susz?rev=92eddc1b57c2d8223965df1b5ce85603687a91a9#92eddc1b57c2d8223965df1b5ce85603687a91a9"
 dependencies = [
  "dashu-int",
  "memmap2",
