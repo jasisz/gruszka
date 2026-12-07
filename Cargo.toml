@@ -18,6 +18,10 @@ gruszka-plain = { path = "kernels/plain" }
 gruszka-trace = { path = "kernels/trace" }
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
+[dev-dependencies]
+# tests/kompot.rs packs and carries with the susz the kernels use
+susz = { path = "../../susz-kernel-parts", features = ["mmap"] }
+
 [features]
 default = ["mimalloc"]
 mimalloc = ["dep:mimalloc", "gruszka-plain/mimalloc", "gruszka-trace/mimalloc"]

@@ -43,16 +43,21 @@
 //! carry` for this Susz file, from a Kompot file this build wrote. The
 //! carried declarations (outcome 5) are not checked again but for a random
 //! sample (`--kompot-sample N`, default 1% and at least 20; seed printed,
-//! `--kompot-seed S`), which is checked with the trap on (a read outside
-//! its trace ends the run; one `carry` carried by its static key, untraced,
-//! with the Merkle closure K' lists for it); the others (outcome 6) are checked in the usual order. Prints `accepted (N checked, M carried from <hash>)`, never
-//! `accepted`.
+//! `--kompot-seed S`; `--kompot-sample 0` checks none), which is checked
+//! with the trap on: a read outside its allow-list ends the run. The
+//! allow-lists are derived from this Susz file and K by susz
+//! (`susz::carry::Allow`, only when the sample is not empty): a declaration
+//! carried by its trace allows its listed reads and its closure, one
+//! carried by its static key (untraced) its Merkle closure. The others
+//! (outcome 6) are checked in the usual order. Prints `accepted (N
+//! checked, M carried from <hash>)`, never `accepted`.
 //!
 //! `--kompot-trap FILE --only NAME` (experimental, a test of traces): checks
 //! NAME alone with reads outside its trace in FILE (bound to this Susz
 //! file) made to fail: a part outside it ends the run (exit 3), a constant
-//! outside it is invisible. FILE is a carried file (`susz kompot carry S K
-//! S FILE`): its traces hold the closure, which a brewed one does not.
+//! outside it is invisible. The trace's allow-list is derived as for
+//! `--drink`'s sample: its listed reads and its closure (`susz kompot carry
+//! S K S FILE` gives a carried file).
 //!
 //! `GRUSZKA_STACK_MB` (milestone 42): each worker's stack in MiB (default
 //! 1024). Recursion that reaches its limit (the stack less a quarter of it,
@@ -431,11 +436,33 @@ impl Pins {
 }
 
 /// What `--drink` brings to the check: the carried file, per
-/// declaration whether it is carried, and the sample checked with the trap.
+/// declaration whether it is carried, and the sample checked with the trap,
+/// with each sampled declaration's allow-list (sorted by declaration).
 struct KIn {
     k: susz::kompot::Kompot,
     carried: Vec<bool>,
     sample: Vec<bool>,
+    allow: Vec<(u32, Vec<u64>)>,
+}
+
+/// The trap's allow-lists of declarations `ds` of the Susz file `bytes`,
+/// whose Kompot file is `k` (`susz::carry::Allow`: the listed reads and the
+/// closure, or the Merkle closure of one carried by its static key).
+fn allow_lists(bytes: &[u8], k: &susz::kompot::Kompot, ds: &[u32], workers: usize) -> Vec<Vec<u64>> {
+    if ds.is_empty() {
+        return Vec::new();
+    }
+    let t = Instant::now();
+    let a = susz::carry::Allow::new(bytes, &k.producer, workers)
+        .unwrap_or_else(|e| finish(2, &format!("declined: kompot: the trap's allow-lists: {e}")));
+    let r = a.reads_all(ds, |d| &k.traces[d as usize], workers);
+    eprintln!(
+        "kompot: allow-lists of {} declarations derived in {:.2} s ({} reads)",
+        ds.len(),
+        t.elapsed().as_secs_f64(),
+        r.iter().map(|x| x.len()).sum::<usize>()
+    );
+    r
 }
 
 /// Writes the Kompot file after the check: the outcome per declaration as
@@ -720,7 +747,8 @@ pub fn run() {
             tr.reads.len(),
             if tr.uncarryable { ", uncarryable" } else { "" }
         );
-        (t, tr.reads.clone())
+        let allow = allow_lists(bytes, &k, &[t], workers).pop().unwrap();
+        (t, allow)
     });
     let kin: Option<KIn> = kompot_in.as_ref().map(|f| {
         let k = read_bound(f);
@@ -771,6 +799,8 @@ pub fn run() {
             pool.swap(i, j);
             sample[pool[i] as usize] = true;
         }
+        let ds: Vec<u32> = (0..nd as u32).filter(|&d| sample[d as usize]).collect();
+        let allow: Vec<(u32, Vec<u64>)> = ds.iter().copied().zip(allow_lists(bytes, &k, &ds, workers)).collect();
         let by_key = (0..nd).filter(|&d| carried[d] && k.traces[d].untraced).count();
         let by_key_sampled = (0..nd).filter(|&d| sample[d] && k.traces[d].untraced).count();
         eprintln!(
@@ -778,7 +808,7 @@ pub fn run() {
             susz::digest::hex(&k.binding.carried_from),
             nc - by_key
         );
-        KIn { k, carried, sample }
+        KIn { k, carried, sample, allow }
     });
     // a trap that fires in the sample exits at once: no file from an earlier
     // run may stay at the output path looking like this run's
@@ -1060,10 +1090,14 @@ pub fn run() {
                                 // the trap of --kompot-trap, or of a carried declaration in the sample
                                 let trap: Option<&[u64]> = match (trap_k, kin) {
                                     (Some((t, reads)), _) if *t == d32 => Some(reads),
-                                    // one carried by its trace with its trace; one
-                                    // carried by its static key (untraced) with the
-                                    // Merkle closure K' lists for it
-                                    (_, Some(ki)) if ki.sample[d] => Some(&ki.k.traces[d].reads),
+                                    // one carried by its trace with its listed reads
+                                    // and closure; one carried by its static key
+                                    // (untraced) with its Merkle closure: both
+                                    // derived before the check (`allow_lists`)
+                                    (_, Some(ki)) if ki.sample[d] => {
+                                        let i = ki.allow.binary_search_by_key(&d32, |x| x.0).expect("a sampled declaration has its allow-list");
+                                        Some(&ki.allow[i].1)
+                                    }
                                     _ => None,
                                 };
                                 w.kompot_begin(d32, trap);
