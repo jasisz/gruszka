@@ -445,23 +445,163 @@ struct KIn {
     allow: Vec<(u32, Vec<u64>)>,
 }
 
-/// The trap's allow-lists of declarations `ds` of the Susz file `bytes`,
-/// whose Kompot file is `k` (`susz::carry::Allow`: the listed reads and the
-/// closure, or the Merkle closure of one carried by its static key).
-fn allow_lists(bytes: &[u8], k: &susz::kompot::Kompot, ds: &[u32], workers: usize) -> Vec<Vec<u64>> {
+/// The names of the records of the loaded file's declarations, from the
+/// terms the load built (`susz::allow::Source`): the trap's allow-lists
+/// are derived without reading MAIN again, walking only the declarations
+/// the sample reaches. `susz::parts::Terms::walk` is the reference.
+struct EnvSource<'e, 'f> {
+    env: &'e env::Env<'f>,
+}
+
+impl EnvSource<'_, '_> {
+    /// The declaration declaring raw name id `n` (`UNDECLARED`: none).
+    fn decl_of_name(&self, n: u32) -> u32 {
+        let r = self.env.row_of_name.get(n as usize).copied().unwrap_or(env::NONE);
+        if r == env::NONE { susz::parts::UNDECLARED } else { self.env.consts.decl(r) }
+    }
+}
+
+impl susz::allow::Source for EnvSource<'_, '_> {
+    fn decls(&self) -> usize {
+        self.env.decl_rows.len()
+    }
+    fn consts(&self) -> u32 {
+        self.env.consts.len() as u32
+    }
+    fn decl_consts(&self, d: u32) -> std::ops::Range<u32> {
+        let (f, n) = self.env.decl_rows[d as usize];
+        f..f + n
+    }
+    fn decl_of(&self, c: u32) -> u32 {
+        self.env.consts.decl(c)
+    }
+    fn kind(&self, d: u32) -> u8 {
+        match self.env.consts.untraced(self.env.decl_rows[d as usize].0).kind {
+            env::CKind::Opaque { .. } => 3,
+            env::CKind::Quot { .. } => 4,
+            _ => 0,
+        }
+    }
+    fn declaring(&self, name: &[&str]) -> Option<u32> {
+        susz::parts::declaring(self.env.bytes, &self.env.st, name)
+    }
+    fn names(&self, d: u32, value: bool, out: &mut Vec<u32>) -> Result<u8, String> {
+        use env::CKind;
+        let e = self.env;
+        let (f, n) = e.decl_rows[d as usize];
+        let mut stack: Vec<u32> = Vec::new();
+        let mut lit = 0u8;
+        out.clear();
+        for r in f..f + n {
+            let c = e.consts.untraced(r);
+            if !value {
+                stack.push(c.ty);
+                match c.kind {
+                    CKind::Induct { ref all, ref ctors, .. } => {
+                        out.extend(all.iter().chain(ctors.iter()).map(|&x| self.decl_of_name(x)))
+                    }
+                    CKind::Ctor { induct, .. } => out.push(self.decl_of_name(induct)),
+                    CKind::Rec { ref all, ref rules, .. } => {
+                        out.extend(all.iter().map(|&x| self.decl_of_name(x)));
+                        // rules held out of the row are its own record too
+                        for &(cn, _, rhs) in e.rec_rules_held_own(r).unwrap_or(&rules[..]).iter() {
+                            out.push(self.decl_of_name(cn));
+                            stack.push(rhs);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match c.kind {
+                CKind::Defn { value, .. } | CKind::Opaque { value, .. } => stack.push(value.peek()),
+                CKind::Thm { value } => match value.peek() {
+                    env::ThmVal::Main(v) => stack.push(v),
+                    env::ThmVal::Block(bi) => {
+                        let mut names = Vec::new();
+                        lit |= susz::parts::block_refs(e.bytes, &e.st, e.blocks[bi as usize], |x| names.push(x), |i| stack.push(i))
+                            .map_err(|f| f.to_string())?;
+                        out.extend(names.into_iter().map(|x| self.decl_of_name(x)));
+                    }
+                },
+                _ => {}
+            }
+        }
+        let nodes = e.main.n();
+        let mut seen: std::collections::HashSet<u32, susz::parts::BuildFx> = Default::default();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            let x = nodes[t as usize];
+            let side = (x.u & !env::U_SIDE) as usize;
+            match x.kind {
+                env::CONST => out.push(self.decl_of_name(x.a)),
+                env::PROJ => {
+                    out.push(self.decl_of_name(e.side.projs[side]));
+                    stack.push(x.a);
+                }
+                env::APP => {
+                    stack.push(x.a);
+                    stack.push(x.b);
+                }
+                k if env::is_lam(k) || env::is_pi(k) => {
+                    stack.push(x.a);
+                    stack.push(x.b);
+                }
+                env::LET => {
+                    stack.push(x.a);
+                    stack.push(x.b);
+                    stack.push(e.side.lets[side].1);
+                }
+                env::NAT => lit |= susz::parts::LIT_NAT_SIG,
+                env::STR => lit |= susz::parts::LIT_STR_SIG,
+                _ => {}
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(lit)
+    }
+}
+
+/// The trap's allow-lists of declarations `ds` of the loaded file, whose
+/// Kompot file is `k` (`susz::allow`: the listed reads and the closure, or
+/// the Merkle closure of one carried by its static key), from the load's
+/// terms (`EnvSource`). Empty `ds`: nothing is derived.
+fn allow_lists(env: &env::Env, k: &susz::kompot::Kompot, ds: &[u32], workers: usize) -> Vec<Vec<u64>> {
     if ds.is_empty() {
         return Vec::new();
     }
     let t = Instant::now();
-    let a = susz::carry::Allow::new(bytes, &k.producer, workers)
+    let src = EnvSource { env };
+    let (r, walked) = susz::allow::allow_lists(&src, k, ds, workers)
         .unwrap_or_else(|e| finish(2, &format!("declined: kompot: the trap's allow-lists: {e}")));
-    let r = a.reads_all(ds, |d| &k.traces[d as usize], workers);
     eprintln!(
-        "kompot: allow-lists of {} declarations derived in {:.2} s ({} reads)",
+        "kompot: allow-lists of {} declarations derived in {:.2} s ({} reads; {walked} sigs and values of {} declarations walked)",
         ds.len(),
         t.elapsed().as_secs_f64(),
-        r.iter().map(|x| x.len()).sum::<usize>()
+        r.iter().map(|x| x.len()).sum::<usize>(),
+        env.decl_rows.len()
     );
+    // GRUSZKA_KOMPOT_ALLOW_CHECK (tests): every carried declaration's
+    // allow-list from the load's terms against the one from the file
+    if std::env::var_os("GRUSZKA_KOMPOT_ALLOW_CHECK").is_some() {
+        let all: Vec<u32> = (0..k.outcomes.len() as u32)
+            .filter(|&d| k.outcomes[d as usize] == susz::kompot::Outcome::Carried)
+            .collect();
+        let fs = susz::allow::FileSource::new(env.bytes).unwrap_or_else(|e| finish(2, &format!("declined: {e}")));
+        let (a, _) = susz::allow::allow_lists(&src, k, &all, workers).unwrap_or_else(|e| finish(2, &e));
+        let (b, _) = susz::allow::allow_lists(&fs, k, &all, workers).unwrap_or_else(|e| finish(2, &e));
+        let bad: Vec<u32> = all.iter().zip(a.iter().zip(&b)).filter(|(_, (x, y))| x != y).map(|(&d, _)| d).collect();
+        eprintln!(
+            "kompot: allow check: {} carried declarations, {} reads, {} mismatches{}",
+            all.len(),
+            a.iter().map(|x| x.len()).sum::<usize>(),
+            bad.len(),
+            bad.first().map_or(String::new(), |d| format!(" (first: declaration {d})"))
+        );
+    }
     r
 }
 
@@ -747,7 +887,7 @@ pub fn run() {
             tr.reads.len(),
             if tr.uncarryable { ", uncarryable" } else { "" }
         );
-        let allow = allow_lists(bytes, &k, &[t], workers).pop().unwrap();
+        let allow = allow_lists(&env, &k, &[t], workers).pop().unwrap();
         (t, allow)
     });
     let kin: Option<KIn> = kompot_in.as_ref().map(|f| {
@@ -800,7 +940,7 @@ pub fn run() {
             sample[pool[i] as usize] = true;
         }
         let ds: Vec<u32> = (0..nd as u32).filter(|&d| sample[d as usize]).collect();
-        let allow: Vec<(u32, Vec<u64>)> = ds.iter().copied().zip(allow_lists(bytes, &k, &ds, workers)).collect();
+        let allow: Vec<(u32, Vec<u64>)> = ds.iter().copied().zip(allow_lists(&env, &k, &ds, workers)).collect();
         let by_key = (0..nd).filter(|&d| carried[d] && k.traces[d].untraced).count();
         let by_key_sampled = (0..nd).filter(|&d| sample[d] && k.traces[d].untraced).count();
         eprintln!(
