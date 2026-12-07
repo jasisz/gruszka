@@ -21,7 +21,8 @@
 //! `--progress[=SECS]` (milestone 37), anywhere: a progress line on stderr
 //! every SECS seconds (default 10).
 //!
-//! Kompot (experimental, docs/kompot.md of the susz crate, draft 10),
+//! Kompot (docs/kompot.md of the susz crate, version 1; README, "Checking
+//! again with Kompot"),
 //! anywhere, `gruszka --help` for one line each. This source is built as
 //! two crates (`TRACING` below): a plain run uses the one without the tracer
 //! (nothing recorded, compiled as if Kompot were not there), these options
@@ -29,15 +30,16 @@
 //!
 //! `--brew K`: every declaration's reads of other constants' values and
 //! hints, and its built-in lookups, are recorded (TRACES; `sig` reads are
-//! derived by `susz kompot carry`, draft 9); after the check, writes a Kompot file with each declaration's
-//! outcome and trace. The Susz file and the executable are pinned (Kompot
+//! derived by `susz kompot carry`, section 6.1); after the check, writes a Kompot file with each declaration's
+//! outcome and trace. The Susz file (for an ndjson input, packed in memory,
+//! none: K is bound to the packed bytes) and the executable are pinned (Kompot
 //! rule 1: identity, times, SHA-256) when the run starts, before anything
 //! is checked; the checker reads the pinned file, and the pins are
 //! verified again before the file is written or a result reported: a file
 //! changed during the run writes nothing and declines. With it (and with `--drink`, `--kompot-trap`)
 //! each declaration is checked in a session of its own and no fact of
 //! another declaration is used; a check that uses one anyway fails the run
-//! and writes no file (Kompot 0, section 6, Uncarryable).
+//! and writes no file (Kompot section 6, Uncarryable).
 //!
 //! `--drink K`: K was written by `susz kompot
 //! carry` for this Susz file, from a Kompot file this build wrote. The
@@ -46,7 +48,7 @@
 //! `--kompot-seed S`; `--kompot-sample 0` checks none), which is checked
 //! with the trap on: a read outside its allow-list ends the run. The
 //! allow-lists are derived from this Susz file and K by susz
-//! (`susz::carry::Allow`, only when the sample is not empty): a declaration
+//! (`susz::allow::Allow`, only when the sample is not empty): a declaration
 //! carried by its trace allows its listed reads and its closure, one
 //! carried by its static key (untraced) its Merkle closure. The others
 //! (outcome 6) are checked in the usual order. Prints `accepted (N
@@ -722,7 +724,10 @@ usage: gruszka [OPTIONS] FILE [WORKERS]
   --progress[=SECS]   a progress line on stderr every SECS seconds (default 10)
   --brew K    write a Kompot file K: what this check read, so the next one can skip what did not change
   --drink K   skip declarations K carried from an earlier check by this build (see `susz kompot carry`); the result says how many
-  --kompot-trap K --only NAME, --kompot-sample N, --kompot-seed S   tests of Kompot traces";
+  --kompot-sample N   with --drink, how many carried declarations to check anyway (default 1%, at least 20; 0 for none)
+  --kompot-seed S     with --drink, the seed that picks the sample (default: from the clock; the seed used is printed)
+  --kompot-trap K --only NAME   a test of Kompot traces: check NAME with reads outside its trace in K made to fail
+  --help      this help";
 
 pub fn run() {
     if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
@@ -755,7 +760,7 @@ pub fn run() {
         finish(2, "declined: usage: gruszka --only NAME[,NAME...] FILE.susz [WORKERS]; NAME may be Foo.* for every name under Foo");
     }
     if args.len() < 2 {
-        eprintln!("usage: gruszka [--progress[=SECS]] FILE [WORKERS] | gruszka --only NAME[,NAME...] FILE.susz [WORKERS]");
+        eprintln!("usage: gruszka [--progress[=SECS]] [--brew K] [--drink K] FILE [WORKERS] | gruszka --only NAME[,NAME...] FILE.susz [WORKERS] | gruszka --help");
         std::process::exit(2);
     }
     let path = &args[1];

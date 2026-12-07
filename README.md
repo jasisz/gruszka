@@ -11,6 +11,7 @@
 <p align="center">
   <a href="#try-it">Try it</a> ·
   <a href="#checking-part-of-a-file">Part of a file</a> ·
+  <a href="#checking-again-with-kompot">Kompot</a> ·
   <a href="#what-it-checks">What it checks</a> ·
   <a href="#a-few-things-inside">A few things inside</a> ·
   <a href="#how-fast">How fast</a> ·
@@ -157,6 +158,58 @@ for the late target, this accounts for 2.3 s of the 2.6, compared with
 1.24 s to load all of MAIN in a full check.
 
 <!-- milestone 26, data/m26 -->
+
+## Checking again with Kompot
+
+After a small change to a project, most declarations of the new export are
+the same as before. Kompot lets Gruszka skip those: a first check writes
+what each declaration read, `susz kompot carry` (susz 0.6 or later) works
+out which declarations of the new export are unchanged, and the next check
+checks only the rest and a random sample of what carried.
+
+```sh
+gruszka --brew old.kompot old.susz                         # full check; also writes old.kompot
+susz kompot carry old.susz old.kompot new.susz new.kompot  # what carries to new.susz
+gruszka --drink new.kompot new.susz                        # checks what did not carry, and a sample
+```
+
+- `--brew K` checks the whole file and writes the Kompot file K: each
+  declaration's outcome and which parts of other constants its check read.
+  Each declaration is checked on its own, without work shared with others,
+  so it costs more than a plain run (about 5 % more instructions on CFSG's
+  j3syl slice). The file is written after the check, rejections
+  included, but not when a pinned file changed during the run or a
+  declaration used work of another (then the run declines); a failed
+  write is reported on stderr and leaves the verdict as it is.
+- `--drink K` takes a file `susz kompot carry` wrote for this Susz file,
+  from a file this same build brewed with the same settings; anything else
+  is declined. Declarations that carried are not checked again, except a
+  random sample checked with a trap: a read outside what the declaration
+  read before ends the run, which then tells you to run a full check. The
+  last line says how much was skipped: `accepted (N checked, M carried
+  from <hash>)`. `--drink K' --brew K2` also writes a Kompot file for the
+  next round, but only when every declaration it checked was accepted.
+- `--kompot-sample N` sets the sample's size (default 1 % of the carried
+  declarations, at least 20; `0` checks none), `--kompot-seed S` its seed
+  (the seed used is printed). The sample is an audit, not a guarantee.
+
+Use Kompot with Susz files: `susz kompot carry` reads Susz files, and an
+ndjson input is only packed in memory (without INDEX, the bytes `susz pack
+--no-index` writes), with K bound to those bytes. The Susz file and the
+gruszka executable are pinned when the run starts
+(identity, times, SHA-256) and checked again at the end; if either changed,
+nothing is written and the run declines. `--brew` and `--drink` take a full
+check, not `--only`. A plain run, without these options, records nothing
+and costs nothing extra: the checker is built twice, with and without the
+tracer, and a plain run uses the one without.
+
+On slices of CFSG checked again after ten days of upstream changes, 88 to
+100 % of declarations carried, and a check of the j3syl slice went from
+51.7 s to 1.7 s. When the one heavy declaration of a slice changes, a check
+with Kompot costs as much as a full one. Details, rules and measurements:
+[docs/kompot.md](https://github.com/jasisz/susz/blob/main/docs/kompot.md)
+in susz. Comparisons with other kernels (Arena, the tables below) are always
+without Kompot.
 
 ## What it checks
 

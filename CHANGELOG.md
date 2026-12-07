@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0
+
+Pears kept from last year's harvest.
+
+Kompot: after a small change to a project, a check can skip what did not
+change. `--brew K` writes what each declaration's check read, `susz kompot
+carry` (susz 0.6.0) carries it to the new export, and `--drink K` checks
+the rest and a random sample of what carried, with a trap on reads outside
+what it read before (README, "Checking again with Kompot"). On the u52
+slice of CFSG, 5437cdc to 965a077, 89.5% carried and the check took 1.3 G
+instructions instead of 207 G. A plain run has no tracer and is unchanged:
+Mathlib at 8 workers takes 434 G instructions, 8.1-8.7 s and 1.75 GiB, as 0.2.8 did (M2 Pro, six interleaved runs each).
+
+- Only nested races keep a race's debt: K and M that lost a nested race on
+  a pair of heads leave that pair's later races to R until the worker has
+  worked as much again. CFSG's max3 at 1 worker 71.7 -> 19.8 G
+  instructions. A declaration declined after a sit-out is tried again
+  without debts, so verdicts are never worse than without them.
+- susz 0.6.0 from crates.io.
+
 ## 0.2.8
 
 45 GiB less pear.

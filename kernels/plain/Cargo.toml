@@ -1,6 +1,6 @@
 [package]
 name = "gruszka-plain"
-version = "0.2.8"
+version = "0.3.0"
 edition = "2024"
 publish = false
 description = "Gruszka's checker built without Kompot's tracer (src/lib.rs, shared)"
@@ -9,9 +9,8 @@ description = "Gruszka's checker built without Kompot's tracer (src/lib.rs, shar
 path = "../../src/lib.rs"
 
 [dependencies]
-# Kompot is in susz main, not on crates.io yet: a git dependency on its
-# commit until susz is released with it (the trap's allow-lists, susz::allow)
-susz = { git = "https://github.com/jasisz/susz", rev = "92eddc1b57c2d8223965df1b5ce85603687a91a9", features = ["mmap"] }
+# Kompot (susz::kompot, susz::allow) is in susz from 0.6.0
+susz = { version = "0.6.0", features = ["mmap"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
