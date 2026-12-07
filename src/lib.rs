@@ -367,16 +367,18 @@ fn flag_of(args: Vec<String>, flag: &str) -> (Option<String>, Vec<String>) {
     (Some(f), rest)
 }
 
+/// With the `allow-check` feature (tests only, not in a normal build):
+/// when this variable is set, `--drink` also derives every carried
+/// declaration's allow-list from the load's terms and from the file
+/// (susz's `FileSource`), and declines on any mismatch.
+const ALLOW_CHECK: &str = "GRUSZKA_KOMPOT_ALLOW_CHECK";
+
 /// Kompot's PRODUCER `settings`: what may change what Gruszka reads or
 /// decides, as text, one `key=value` per line: the build's cargo features
 /// and debug assertions, then every SK_*, GRUSZKA_* and SUSZ_* environment
 /// variable set, sorted. A superset: some of them only print diagnostics,
 /// which costs nothing but a mismatch when settings are compared.
-/// Tests: `--drink` also derives every carried declaration's allow-list
-/// from the load's terms and from the file (susz's `FileSource`) and
-/// reports the mismatches. Not part of the settings (`kompot_settings`).
-const ALLOW_CHECK: &str = "GRUSZKA_KOMPOT_ALLOW_CHECK";
-
+/// `ALLOW_CHECK` is left out: it changes no verdict and no trace.
 fn kompot_settings() -> Vec<u8> {
     let mut feats = Vec::new();
     for (on, f) in [
@@ -592,8 +594,9 @@ fn allow_lists(env: &env::Env, k: &susz::kompot::Kompot, ds: &[u32], workers: us
         r.iter().map(|x| x.len()).sum::<usize>(),
         env.decl_rows.len()
     );
-    // GRUSZKA_KOMPOT_ALLOW_CHECK (tests): every carried declaration's
-    // allow-list from the load's terms against the one from the file
+    // `allow-check` (tests): every carried declaration's allow-list from
+    // the load's terms against the one from the file
+    #[cfg(feature = "allow-check")]
     if std::env::var_os(ALLOW_CHECK).is_some() {
         let all: Vec<u32> = (0..k.outcomes.len() as u32)
             .filter(|&d| k.outcomes[d as usize] == susz::kompot::Outcome::Carried)
@@ -609,6 +612,9 @@ fn allow_lists(env: &env::Env, k: &susz::kompot::Kompot, ds: &[u32], workers: us
             bad.len(),
             bad.first().map_or(String::new(), |d| format!(" (first: declaration {d})"))
         );
+        if !bad.is_empty() {
+            finish(2, &format!("declined: kompot: allow check: {} mismatches", bad.len()));
+        }
     }
     r
 }

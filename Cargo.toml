@@ -26,6 +26,9 @@ susz = { path = "../../susz-kernel-parts", features = ["mmap"] }
 default = ["mimalloc"]
 mimalloc = ["dep:mimalloc", "gruszka-plain/mimalloc", "gruszka-trace/mimalloc"]
 cnt = ["gruszka-plain/cnt", "gruszka-trace/cnt"]
+# tests only (not in a release): GRUSZKA_KOMPOT_ALLOW_CHECK makes --drink
+# check the trap's allow-lists from the load against the file's
+allow-check = ["gruszka-plain/allow-check", "gruszka-trace/allow-check"]
 # milestone 15: configuration switches (SK_*) read at start; off: defaults as constants
 knobs = ["gruszka-plain/knobs", "gruszka-trace/knobs"]
 

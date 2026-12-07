@@ -20,6 +20,8 @@ rustc-hash = "2"
 smallvec = { version = "1", features = ["union"] }
 
 [features]
+# tests only: GRUSZKA_KOMPOT_ALLOW_CHECK cross-checks the trap's allow-lists
+allow-check = []
 cnt = []
 knobs = []
 mimalloc = []

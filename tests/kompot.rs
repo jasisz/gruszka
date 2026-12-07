@@ -36,8 +36,18 @@ fn run_check(args: &[&str], check: bool) -> (i32, String, String) {
 
 #[test]
 fn a_sample_of_zero_traps_nothing_and_a_full_one_traps_every_carried_declaration() {
-    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adv/good_cases_direct_second_field.ndjson");
-    let (s, _) = susz::pack::pack_to_vec(src, &susz::pack::Options { index: true, threads: 1 }).unwrap();
+    let src = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/adv/good_cases_direct_second_field.ndjson"
+    );
+    let (s, _) = susz::pack::pack_to_vec(
+        src,
+        &susz::pack::Options {
+            index: true,
+            threads: 1,
+        },
+    )
+    .unwrap();
     let sp = tmp("x.susz");
     std::fs::write(&sp, &s).unwrap();
     let (k, k2) = (tmp("x.kompot"), tmp("x2.kompot"));
@@ -50,24 +60,56 @@ fn a_sample_of_zero_traps_nothing_and_a_full_one_traps_every_carried_declaration
     // no sample: nothing trapped, no allow-list derived
     let (rc, out, err) = run(&["--drink", &k2, "--kompot-sample", "0", &sp, "1"]);
     assert_eq!(rc, 0, "{out}{err}");
-    assert!(out.contains(&format!("{} carried from", sum.carried)), "{out}");
+    assert!(
+        out.contains(&format!("{} carried from", sum.carried)),
+        "{out}"
+    );
     assert!(err.contains("a sample of 0"), "{err}");
     assert!(!err.contains("allow-lists"), "{err}");
     // every carried declaration in the sample, each trapped with its
     // derived allow-list, all accepted
-    let (rc, out, err) = run(&["--drink", &k2, "--kompot-sample", "1000000", "--kompot-seed", "1", &sp, "1"]);
+    let (rc, out, err) = run(&[
+        "--drink",
+        &k2,
+        "--kompot-sample",
+        "1000000",
+        "--kompot-seed",
+        "1",
+        &sp,
+        "1",
+    ]);
     assert_eq!(rc, 0, "{out}{err}");
     assert!(out.contains(" 0 carried from"), "{out}");
-    assert!(err.contains(&format!("allow-lists of {} declarations", sum.carried)), "{err}");
-    // the cross-check is not a setting: K brewed without it is drunk with
-    // it, and the load's allow-lists equal the file's
-    let (rc, out, err) =
-        run_check(&["--drink", &k2, "--kompot-sample", "1000000", "--kompot-seed", "1", &sp, "1"], true);
-    assert_eq!(rc, 0, "{out}{err}");
     assert!(
-        err.contains(&format!("allow check: {} carried declarations", sum.carried)) && err.contains(" 0 mismatches"),
+        err.contains(&format!("allow-lists of {} declarations", sum.carried)),
         "{err}"
     );
+    // the cross-check is not a setting: K brewed without it is drunk with
+    // it, and the load's allow-lists equal the file's (`allow-check`)
+    #[cfg(feature = "allow-check")]
+    {
+        let (rc, out, err) = run_check(
+            &[
+                "--drink",
+                &k2,
+                "--kompot-sample",
+                "1000000",
+                "--kompot-seed",
+                "1",
+                &sp,
+                "1",
+            ],
+            true,
+        );
+        assert_eq!(rc, 0, "{out}{err}");
+        assert!(
+            err.contains(&format!(
+                "allow check: {} carried declarations",
+                sum.carried
+            )) && err.contains(" 0 mismatches"),
+            "{err}"
+        );
+    }
     for f in [&sp, &k, &k2] {
         let _ = std::fs::remove_file(f);
     }
