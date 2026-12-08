@@ -4953,6 +4953,14 @@ impl Worker {
         if [ol, nil, cons, ch, chn].contains(&NONE) {
             return decline("string literal expansion needs String.ofList, List, Char and Char.ofNat declared before");
         }
+        // the expansion's constants are used like written ones, and only
+        // the built-ins' shapes make it a String
+        for r in [ol, nil, cons, ch, chn] {
+            self.check_safety(r)?;
+        }
+        if !k.string_expand_ok {
+            return decline("string literal expansion needs String.ofList, List, Char and Char.ofNat of the built-ins' types");
+        }
         let l0 = self.ll_intern(&[ZERO]);
         let chv = self.mk_const(ch, LL_EMPTY)?;
         let nilc = self.mk_const(nil, l0)?;
@@ -6816,6 +6824,22 @@ impl Worker {
         if ok { Ok(()) } else { reject("undeclared universe parameter") }
     }
 
+    /// A use of constant `row`, written or implied (a literal's type, its
+    /// expansion): a safe declaration uses no unsafe and no partial one, an
+    /// unsafe one anything (Lean's infer_constant).
+    fn check_safety(&self, row: u32) -> R<()> {
+        let c = self.ci(row);
+        if c.is_unsafe() && self.safety != 1 {
+            return reject(format!("invalid declaration, it uses unsafe declaration {}", self.env.name_str(c.name)));
+        }
+        if let CKind::Defn { safety: 2, .. } = c.kind {
+            if self.safety == 0 {
+                return reject(format!("safe declaration must not use partial declaration {}", self.env.name_str(c.name)));
+            }
+        }
+        Ok(())
+    }
+
     fn infer_const(&mut self, t: u32, ls: u32, check: bool) -> R<V> {
         let name = self.ta(t);
         let row = self.row_of(name);
@@ -6827,14 +6851,7 @@ impl Worker {
             return reject(format!("wrong number of universe levels for {}", self.env.name_str(name)));
         }
         if check {
-            if c.is_unsafe() && self.safety != 1 {
-                return reject(format!("invalid declaration, it uses unsafe declaration {}", self.env.name_str(name)));
-            }
-            if let CKind::Defn { safety: 2, .. } = c.kind {
-                if self.safety == 0 {
-                    return reject(format!("safe declaration must not use partial declaration {}", self.env.name_str(name)));
-                }
-            }
+            self.check_safety(row)?;
             let lvls = self.ll_get(t).to_vec();
             for l in lvls {
                 self.check_levels(l)?;
@@ -7292,11 +7309,20 @@ impl Worker {
         }
     }
 
+    /// A literal's type: the constant `Nat` (`String`), a use of it like
+    /// one written (issue #5). It must be declared before, usable by the
+    /// declaration (`check_safety`) and the built-in inductive
+    /// (`Known::nat_ok`, `string_ok`), as the literal stands for one.
     fn lit_type(&mut self, nat: bool) -> R<V> {
-        let k = self.env.known;
+        let name = if nat { "Nat" } else { "String" };
         let r = self.kvis(if nat { 0 } else { 17 });
         if r == NONE {
-            return decline("literal used before Nat/String is declared");
+            return reject(format!("unknown constant {name} (the type of a literal)"));
+        }
+        self.check_safety(r)?;
+        let k = self.env.known;
+        if !(if nat { k.nat_ok } else { k.string_ok }) {
+            return reject(format!("{name} is not the built-in inductive type a literal needs"));
         }
         self.mk_const(r, LL_EMPTY)
     }

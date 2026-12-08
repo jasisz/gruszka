@@ -1222,6 +1222,15 @@ pub struct Known {
     pub quot_ind: u32,
     /// Nat binary operations, in `NatOp` order.
     pub nat_ops: [u32; 14],
+    /// `Nat` is the built-in inductive (`Nat : Type`, constructors
+    /// `Nat.zero : Nat` and `Nat.succ : Nat → Nat`): a Nat literal's type
+    /// and the kernel's Nat rules need it (issue #5)
+    pub nat_ok: bool,
+    /// `String` is an inductive `String : Type`: a string literal's type
+    pub string_ok: bool,
+    /// `String.ofList : List.{0} Char → String`, `Char.ofNat : Nat →
+    /// Char` and List's constructors: a string literal's expansion
+    pub string_expand_ok: bool,
 }
 
 pub const NONE: u32 = u32::MAX;
@@ -1347,17 +1356,24 @@ impl<'f> Env<'f> {
     pub fn known_row(&self, canon: u32) -> u32 {
         self.row_of_canon.get(canon as usize).copied().unwrap_or(NONE)
     }
-    /// `nat_op` of a row: nonzero only for a Nat operation without
-    /// universe parameters, which the check relies on (its sig).
-    /// A row with the name of a Nat operation and universe parameters
-    /// answers 0 from its sig, which is read just the same (NAT_LEVELLED).
+    /// `nat_op` of a row: nonzero only for the built-in Nat operation (no
+    /// universe parameters, the built-in's type, Nat the built-in), which
+    /// the check relies on (its sig and Nat's).
+    /// A row with the name of a Nat operation that is not the built-in
+    /// answers 0 from those sigs, which are read just the same (NAT_LEVELLED).
     #[inline(always)]
     pub fn nat_op(&self, tr: &Tracer, row: u32) -> u8 {
         let x = self.nat_op[row as usize];
-        // the plain checker's loader stores 0 for a levelled row
+        // the plain checker's loader stores 0 for a row that is not the built-in
         if KOMPOT && x != 0 {
             // a rule by the constant's name
             tr.builtin(row);
+            // Nat declared before the operation (a built-in's type names
+            // it), so visible wherever the operation is
+            let nat = self.known_row(self.known.nat);
+            if nat != NONE && self.consts.decl(nat) < self.consts.decl(row) {
+                tr.builtin(nat);
+            }
             if x == NAT_LEVELLED {
                 return 0;
             }
@@ -1848,7 +1864,11 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
         quot_lift: find(&["Quot", "lift"]),
         quot_ind: find(&["Quot", "ind"]),
         nat_ops: [NONE; 14],
+        nat_ok: false,
+        string_ok: false,
+        string_expand_ok: false,
     };
+    let bool_canon = find(&["Bool"]);
     for (i, op) in NAT_OPS.iter().enumerate() {
         known.nat_ops[i] = find(&["Nat", op]);
     }
@@ -1930,17 +1950,105 @@ pub fn load_part<'f>(bytes: &'f [u8], part: Option<&Part>) -> Result<Env<'f>, Lo
     };
     known.nat_zero_lit = unlevelled(known.nat_zero);
     known.nat_succ_lit = unlevelled(known.nat_succ);
+    // Literals stand for the built-in Nat and String (issue #5): a literal's
+    // type is the constant `Nat` (`String`), and the kernel's Nat rules
+    // read `Nat.zero`, `Nat.succ` and the Nat operations as the built-ins.
+    // That holds only when the constants of those names have the
+    // built-ins' shapes: otherwise a literal is rejected (`lit_type`) and
+    // the names are ordinary constants. Each shape is a function of sigs
+    // the check reads where it relies on it (Nat's block, the operation's
+    // row), so Kompot's reads cover it.
+    let n = main.n();
+    let one = lvl_intern.get(&(1, 0, 0)).copied().unwrap_or(NONE);
+    let canon_at = |t: u32| st.name_canon[n[t as usize].a as usize];
+    // the constant `c` with no universe levels
+    let is_const = |t: u32, c: u32| c != NONE && n[t as usize].kind == CONST && n[t as usize].b == 0 && canon_at(t) == c;
+    // `A → B`: a Pi whose body does not use its variable
+    let is_arrow = |t: u32, a: &dyn Fn(u32) -> bool, b: &dyn Fn(u32) -> bool| {
+        is_pi(n[t as usize].kind) && a(n[t as usize].a) && b(n[t as usize].b)
+    };
+    let row = |c: u32| -> Option<&ConstInfo> {
+        match row_of_canon.get(c as usize) {
+            Some(&r) if c != NONE && r != NONE => Some(&ld.consts[r as usize]),
+            _ => None,
+        }
+    };
+    // an inductive type `T : Type` with no universe parameters,
+    // parameters or indices: its constructors
+    let plain_type = |c: u32| -> Option<&[u32]> {
+        let ci = row(c)?;
+        match &ci.kind {
+            CKind::Induct { nparams: 0, nindices: 0, ctors, .. }
+                if ci.lparams.is_empty() && n[ci.ty as usize].kind == SORT && n[ci.ty as usize].a == one =>
+            {
+                Some(ctors)
+            }
+            _ => None,
+        }
+    };
+    let typed = |c: u32, ok: &dyn Fn(u32) -> bool| row(c).is_some_and(|ci| ci.lparams.is_empty() && ok(ci.ty));
+    let nat = known.nat;
+    let is_nat = |t: u32| is_const(t, nat);
+    // Nat : Type with Nat.zero : Nat and Nat.succ : Nat → Nat, in that order
+    known.nat_ok = plain_type(nat).is_some_and(|cs| {
+        cs.len() == 2 && st.name_canon[cs[0] as usize] == known.nat_zero && st.name_canon[cs[1] as usize] == known.nat_succ
+    }) && typed(known.nat_zero, &is_nat)
+        && typed(known.nat_succ, &|t| is_arrow(t, &is_nat, &is_nat));
+    known.string_ok = plain_type(known.string).is_some();
+    // a string literal's expansion `String.ofList [Char.ofNat c, ...]`
+    // (a `List.{0} Char` of List's constructors) is a String
+    let (list, ch, string) = (known.list, known.char_, known.string);
+    let is_list_char = |t: u32| {
+        let x = n[t as usize];
+        x.kind == APP
+            && list != NONE
+            && n[x.a as usize].kind == CONST
+            && n[x.a as usize].b != 0
+            && side.lvls[n[x.a as usize].b as usize] == 1
+            && side.lvls[n[x.a as usize].b as usize + 1] == 0
+            && canon_at(x.a) == list
+            && is_const(x.b, ch)
+    };
+    let list_ctor = |c: u32| {
+        row(c).is_some_and(|ci| {
+            ci.lparams.len() == 1 && matches!(ci.kind, CKind::Ctor { induct, .. } if st.name_canon[induct as usize] == list)
+        })
+    };
+    known.string_expand_ok = known.string_ok
+        && known.nat_ok
+        && plain_type(ch).is_some()
+        && typed(known.string_of_list, &|t| is_arrow(t, &is_list_char, &|t| is_const(t, string)))
+        && typed(known.char_of_nat, &|t| is_arrow(t, &is_nat, &|t| is_const(t, ch)))
+        && list_ctor(known.list_nil)
+        && list_ctor(known.list_cons);
+    if !known.nat_ok {
+        known.nat_zero_lit = NONE;
+        known.nat_succ_lit = NONE;
+    }
+    // a Nat operation is the built-in when Nat is, it has no universe
+    // parameters and the built-in's type (`Nat → Nat → Nat`; `Nat → Nat →
+    // Bool` for beq and ble); otherwise it is an ordinary constant
+    let op_shaped = |c: &ConstInfo, j: usize| -> bool {
+        let res = if NAT_OPS[j] == "beq" || NAT_OPS[j] == "ble" { bool_canon } else { nat };
+        c.lparams.is_empty() && is_arrow(c.ty, &is_nat, &|u| is_arrow(u, &is_nat, &|t| is_const(t, res)))
+    };
     let mut nat_op = vec![0u8; ld.consts.len()];
     for (i, c) in ld.consts.iter().enumerate() {
         let cn = st.name_canon[c.name as usize];
         let x = if let Some(j) = known.nat_ops.iter().position(|&x| x == cn && x != NONE) {
-            1 + j as u8
+            if known.nat_ok && op_shaped(c, j) { 1 + j as u8 } else { NAT_LEVELLED }
         } else if cn == known.nat_succ && cn != NONE {
-            100
+            if known.nat_ok { 100 } else { NAT_LEVELLED }
         } else {
             0
         };
-        nat_op[i] = if x != 0 && !c.lparams.is_empty() { if KOMPOT { NAT_LEVELLED } else { 0 } } else { x };
+        // a row of a built-in's name that is not the built-in (universe
+        // parameters, another type, Nat not the built-in) answers 0 from
+        // its sig and Nat's, which Kompot reads just the same
+        nat_op[i] = if x != 0 && !c.lparams.is_empty() { NAT_LEVELLED } else { x };
+        if nat_op[i] == NAT_LEVELLED && !KOMPOT {
+            nat_op[i] = 0;
+        }
     }
     // milestone 24s: the quotient package's names are reserved. Lean's
     // kernel adds Quot, Quot.mk, Quot.lift and Quot.ind together at the
