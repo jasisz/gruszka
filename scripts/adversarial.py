@@ -1581,3 +1581,52 @@ body = w.app(w.app(w.const(I), w.app(w.const(Q), w.bvar(0))), w.app(T, c1))
 w.thm(w.name("t"), w.pi(m, cN, w.app(w.const(Q), w.bvar(0))), w.lam(m, cN, body))
 w.save(f"{out}/bad_m34_lam_type_escape.ndjson")
 print("milestone 34 lambda type vectors written")
+# ---- issue #5: a literal's type is a use of the constant Nat (String),
+# checked like a written one: declared before, not unsafe for a safe
+# declaration, and the built-in inductive (Nat : Type with Nat.zero : Nat
+# and Nat.succ : Nat → Nat; String : Type). Lean's leanchecker rejects the
+# bad ones with an unknown constant (it does not load unsafe constants).
+def issue5_nat_base(succ="succ"):
+    # Arena tutorial 070's N with zero and succ, renamed Nat
+    w = from_base(n_base)
+    w.lines = [l.replace('"str":"N"}', '"str":"Nat"}') if l.startswith('{"in":1,') else
+               l.replace('"str":"succ"}', '"str":"%s"}' % succ) if l.startswith('{"in":3,') else l for l in w.lines]
+    return w, w.const(1)
+w, cN = issue5_nat_base()
+x = w.name("x"); h = w.name("h")
+Q = w.name("Q"); w.axiom(Q, w.pi(x, cN, w.sort(0))); cQ = w.const(Q)
+w.defn(w.name("five"), cN, w.ex(natVal="5"), h={"regular": 1})
+lhs = w.app(cQ, w.ex(natVal="5"))
+w.thm(w.name("t"), w.pi(h, lhs, w.app(cQ, w.app(w.const(3), w.ex(natVal="4")))), w.lam(h, lhs, w.bvar(0)))
+w.save(f"{out}/good_issue5_nat_literals.ndjson")
+# unsafe def Nat (String) : Prop := False; theorem bad : False := 0 ("x"),
+# and the same with Nat written: (fun (t : Nat) => t) 0
+for lit, ty_name, nm in ((("natVal", "0"), "Nat", "unsafe_nat"), (("natVal", "0"), "Nat", "unsafe_nat_explicit"), (("strVal", "x"), "String", "unsafe_string")):
+    w, prop, f = base()
+    T = w.name(ty_name); w.defn(T, prop, w.const(f), safety="unsafe")
+    v = w.ex(**{lit[0]: lit[1]})
+    if nm.endswith("explicit"):
+        v = w.app(w.lam(w.name("t"), w.const(T), w.bvar(0)), v)
+    w.thm(w.name("bad"), w.const(f), v)
+    w.save(f"{out}/bad_issue5_{nm}.ndjson")
+# no Nat (String) at all
+for lit, nm in ((("natVal", "0"), "nat_missing"), (("strVal", "x"), "string_missing")):
+    w, prop, f = base()
+    w.thm(w.name("bad"), w.const(f), w.ex(**{lit[0]: lit[1]}))
+    w.save(f"{out}/bad_issue5_{nm}.ndjson")
+# a safe definition named Nat (String) that unfolds to False
+for lit, ty_name, nm in ((("natVal", "0"), "Nat", "nat_safe_def"), (("strVal", "x"), "String", "string_safe_def")):
+    w, prop, f = base()
+    T = w.name(ty_name); w.defn(T, prop, w.const(f), h={"regular": 1})
+    w.thm(w.name("bad"), w.const(f), w.ex(**{lit[0]: lit[1]}))
+    w.save(f"{out}/bad_issue5_{nm}.ndjson")
+# Nat's second constructor is Nat.next; Nat.succ is a definition (the
+# identity): Nat.succ 0 unfolds to 0, but read as the built-in it is 1
+w, cN = issue5_nat_base("next")
+x = w.name("x"); h = w.name("h"); n = w.name("n")
+Q = w.name("Q"); w.axiom(Q, w.pi(x, cN, w.sort(0))); cQ = w.const(Q)
+S = w.name("succ", pre=1); w.defn(S, w.pi(n, cN, cN), w.lam(n, cN, w.bvar(0)), h={"regular": 1})
+lhs = w.app(cQ, w.app(w.const(S), w.ex(natVal="0")))
+w.thm(w.name("bad"), w.pi(h, lhs, w.app(cQ, w.ex(natVal="1"))), w.lam(h, lhs, w.bvar(0)))
+w.save(f"{out}/bad_issue5_nat_succ_not_ctor.ndjson")
+print("issue 5 literal vectors written")
