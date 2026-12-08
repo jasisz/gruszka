@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1
+
+A literal is a use of `Nat` (`String`), checked like a written one. Before,
+the type of `0` was the constant `Nat` found by name, so an export with
+`unsafe def Nat : Prop := False` got `theorem bad : False := 0` accepted
+(#5, found by Mrmaxmeier with differential fuzzing). Now the type of a
+literal must be declared before (else `unknown constant`), pass the same
+safety check as a written constant, and be the built-in inductive; when
+`Nat` is not the built-in, the Nat operations are ordinary constants.
+Exports with the genuine prelude are not affected: Mathlib at 8 workers
+436 G instructions and 1.8 GiB, as 0.3.0.
+
 ## 0.3.0
 
 Pears kept from last year's harvest.
