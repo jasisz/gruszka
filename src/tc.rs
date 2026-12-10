@@ -11800,11 +11800,15 @@ pub static SHK: [std::sync::atomic::AtomicU64; 200] = [const { std::sync::atomic
 const SHR_BITS: u32 = 12;
 /// whether they count in the L2 budget of the direct tables
 const SH_IN_DM: bool = false;
-/// nodes a verification walks at most, over 4 (`sh_get`). 0: off (the
-/// default; knobs SK_SH_B=64 turns it on). Measured 12-10: taylor, cedar,
-/// cslib -1.5..-2.2% instructions, Mathlib +0.2..+1.2% and cycles up to
-/// +8%: the verification walk costs about what it saves.
-const SH_BUDGET: u32 = 0;
+/// nodes a verification walks at most, over 4 (`sh_get`); 0 turns the
+/// table off (knobs SK_SH_B). With the cost model of `sh_on` (SH_PAY 16),
+/// measured 12-10 (non-PGO, 1 worker, median of 5 interleaved pairs, M2):
+/// cycles taylor -4.0%, cedar -1.7%, cslib -1.8%, etale -1.4%, Mathlib
+/// -1.3% (4 and 8 workers -2.6..-3.5%), RAM unchanged. Thresholds at x1/4,
+/// x1, x4 (B 16/64/256 at pay 16, pay 4/16/64 at B 64; cedar, Mathlib):
+/// cycles -0.2..-3.5%, no step; without the cost model Mathlib cycles were
+/// up to +8%.
+const SH_BUDGET: u32 = 64;
 #[inline(always)]
 fn cntvct() -> u64 {
     #[cfg(target_arch = "aarch64")]
@@ -11839,7 +11843,7 @@ fn sh_nohit() -> bool {
     *M.get_or_init(|| std::env::var_os("SK_SH_NOHIT").is_some())
 }
 /// `sh_on`: calls before the cost model decides, the nodes a call counts
-/// as, nodes walked a saved tick pays for
+/// as, nodes walked a saved tick pays for (knobs SK_SH_PAY; see SH_BUDGET)
 const SH_CALLS: u64 = 256;
 const SH_CALL_NODES: u64 = 4;
 const SH_PAY: u64 = 16;
