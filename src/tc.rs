@@ -1398,6 +1398,27 @@ pub struct Worker {
     /// 79% of `infer_u` hits are exact repeats). Stamped with the generation
     /// like `cdm`: a region's close or a new session leaves its entries unread.
     ifr: Vec<[u32; 6]>,
+    /// perf/rpylean-gap: check-mode inferences by signature and used
+    /// entries (`sh_get`): [tag, generation, u, ls, lp, term, lowest
+    /// variable, type]
+    shr: Vec<[u32; 8]>,
+    /// nodes the current shape walk may still compute
+    sh_left: u32,
+    /// knobs: the branch of infer_full that missed (0 all, 1 used, 2 other)
+    sh_branch: u32,
+    /// `sh_get`'s key and lowest variable, for `sh_put`
+    sh_key: (u64, u32),
+    /// the declaration's cost model of `sh_get`: calls, nodes verified,
+    /// ticks the hits saved, ticks into the declaration when it went off
+    /// (0: on)
+    sh_calls: u64,
+    sh_spent: u64,
+    sh_saved: u64,
+    sh_off: u32,
+    /// knobs: inside a canon_app argument's thunk (timer)
+    canon_t: bool,
+    proj_t: bool,
+    proj_seen: FxHashSet<u64>,
     /// milestone 17: same_term's pairs, direct-mapped (TDM_MASK + 1 slots)
     tdm: Vec<[u32; 8]>,
     /// on for the declaration (not in inductive groups or the quotient)
@@ -1411,6 +1432,8 @@ pub struct Worker {
     cnt_in_miss: bool,
     #[cfg(feature = "cnt")]
     cnt_in_rep: bool,
+    #[cfg(feature = "cnt")]
+    cnt_in_rep2: bool,
     /// p2 threshold base: values in the session when the declaration began
     p2_vals0: u64,
     // ---- milestone 10: sessions (see STATUS.md)
@@ -1841,6 +1864,17 @@ impl Worker {
             cdm: vec![[0; 5]; 1usize << (CDM_BITS as i32 + DM_MAX)],
             dmm: DmMasks::for_shift(dm_shift(shared.active.load(Ordering::Relaxed))),
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
+            shr: vec![[0; 8]; if sh_budget() != 0 { 1usize << (SHR_BITS as i32 + DM_MAX) } else { 1 }],
+            sh_left: 0,
+            sh_branch: 0,
+            sh_key: (0, 0),
+            sh_calls: 0,
+            sh_spent: 0,
+            sh_saved: 0,
+            sh_off: 0,
+            canon_t: false,
+            proj_t: false,
+            proj_seen: FxHashSet::default(),
             tdm: vec![[0; 8]; (dm_bits(2) + 1) << DM_MAX],
             p1_active: false,
             p1_left: 0,
@@ -1852,6 +1886,8 @@ impl Worker {
             cnt_in_miss: false,
             #[cfg(feature = "cnt")]
             cnt_in_rep: false,
+            #[cfg(feature = "cnt")]
+            cnt_in_rep2: false,
             cll_memo: Default::default(),
             cll_dm: vec![[0; 4]; (CLL_MASK + 1) << DM_MAX],
             lsub_dm: vec![[0; 4]; (LSUB_MASK + 1) << DM_MAX],
@@ -2319,7 +2355,8 @@ impl Worker {
         self.cgen_bump();
         self.stats.sess_resets += 1;
         #[cfg(feature = "cnt")]
-        { self.nm.cnt_sess.clear(); THUNK_KINDS[1172].fetch_add(1, Ordering::Relaxed); }
+        { self.nm.cnt_sess.clear(); self.nm.sh_sess.clear(); self.nm.sh_memo.clear(); THUNK_KINDS[1172].fetch_add(1, Ordering::Relaxed); }
+        if KNOBS { self.proj_seen.clear(); }
         self.lam_any = false;
         self.sess_len = 0;
         if self.ll.len() + self.lss.len() + self.lv.len() > self.lvl_flush {
@@ -2369,6 +2406,7 @@ impl Worker {
 
     /// Clears everything that depends on the declaration being checked.
     pub fn reset(&mut self, d: u32) {
+        (self.sh_calls, self.sh_spent, self.sh_saved, self.sh_off) = (0, 0, 0, 0);
         #[cfg(feature = "cnt")]
         THUNK_KINDS[1167].fetch_add(self.ticks.wrapping_sub(self.decl_ticks0) as u64, Ordering::Relaxed);
         self.arena_full = false;
@@ -2514,6 +2552,7 @@ impl Worker {
             self.stab.iter_mut().for_each(|s| *s = 0);
             self.cdm.iter_mut().for_each(|s| *s = [0; 5]);
             self.ifr.iter_mut().for_each(|s| *s = [0; 6]);
+            self.shr.iter_mut().for_each(|s| *s = [0; 8]);
             self.tdm.iter_mut().for_each(|s| *s = [0; 8]);
             self.pdm.iter_mut().for_each(|s| *s = [0; 5]);
             self.udm.iter_mut().for_each(|s| *s = [0; 5]);
@@ -4377,7 +4416,28 @@ impl Worker {
                         Some(self.intern(Val::Neu { head: Head::Const(r, llr), spine: EMPTY })?)
                     }
                 }
-                _ => match self.thunk(a, env, ls) {
+                _ => match {
+                    let outer = KNOBS && !self.canon_t;
+                    let c0 = if outer { self.canon_t = true; cntvct() } else { 0 };
+                    let r = self.thunk(a, env, ls);
+                    if outer {
+                        self.canon_t = false;
+                        let dt = cntvct() - c0;
+                        SHK[160].fetch_add(dt, Ordering::Relaxed);
+                        SHK[161].fetch_add(1, Ordering::Relaxed);
+                        // a proof by its head: an application of a theorem
+                        let mut h = a;
+                        while self.tk(h) == APP { h = self.ta(h); }
+                        if self.tk(h) == CONST {
+                            let row = self.row_of(self.ta(h));
+                            if row != NONE && matches!(self.ci(row).kind, CKind::Thm { .. }) {
+                                SHK[162].fetch_add(dt, Ordering::Relaxed);
+                                SHK[163].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    r
+                } {
                     Ok(x) => Some(x),
                     Err(e) => {
                         self.argstack.truncate(base);
@@ -4650,6 +4710,7 @@ impl Worker {
                 let b = self.tb(term);
                 if self.lam_any {
                     if let Some(r) = self.lam_type_at(term, env, ls, x)? {
+                        if KNOBS { SHK[151].fetch_add(1, Ordering::Relaxed); }
                         return Ok(r);
                     }
                 }
@@ -4709,10 +4770,23 @@ impl Worker {
     /// other variables were measured too (a walk per checked lambda, Init
     /// +0.6% instructions): their records were not used enough to pay.
     fn lam_type_record(&mut self, lam: u32, ek: u32, ls: u32, b: u32, r: V, y: V) {
-        if lam == NONE || self.trng(b) == 0 || self.used_mask(self.tb(lam)) & 1 == 0 || self.has_fvar(r) {
+        if lam == NONE || self.trng(b) == 0 || self.used_mask(self.tb(lam)) & 1 == 0 {
+            return;
+        }
+        let rf = self.has_fvar(r);
+        if rf && lam_fv_fuel() == 0 {
             return;
         }
         let Val::Neu { head: Head::FVar(yi), .. } = self.val(y) else { return };
+        if rf {
+            // knobs (idea 7): a type mentioning other variables, not y
+            let mut f = lam_fv_fuel();
+            if self.mentions_fv(r, yi, &mut f) != Some(false) {
+                if KNOBS { SHK[152].fetch_add(1, Ordering::Relaxed); }
+                return;
+            }
+            if KNOBS { SHK[150].fetch_add(1, Ordering::Relaxed); }
+        }
         // the entries the lambda reads (its used mask); in a wide context
         // every entry (no used-variable walk there). Each must be closed
         // or a variable other than y; anything else is not walked (a walk
@@ -5500,10 +5574,26 @@ impl Worker {
                 Head::Stuck(x) if pi == 0 => x,
                 _ => self.neu_prefix(head, spine, pi)?,
             };
-            let b = if cheap { self.whnf_core_c(base, true)? } else { self.whnf(base)? };
+            let outer = KNOBS && !self.proj_t;
+            let c0 = if outer { self.proj_t = true; cntvct() } else { 0 };
+            let ib = KNOBS && matches!(self.val(base), Val::Neu { head: Head::Const(r, _), .. } if matches!(self.ci(r).kind, CKind::Defn { .. }));
+            let b = if cheap { self.whnf_core_c(base, true) } else { self.whnf(base) };
+            if outer { self.proj_t = false; }
+            let b = b?;
             let (sname, idx) = self.projs[(elims[pi] & !PROJ_BIT) as usize];
             let _ = sname;
-            if let Some(f) = self.ctor_field(b, idx)? {
+            let fr = self.ctor_field(b, idx)?;
+            if outer {
+                let dt = cntvct() - c0;
+                let j = if ib && fr.is_some() { 0 } else if fr.is_some() { 2 } else { 4 };
+                SHK[170 + j].fetch_add(1, Ordering::Relaxed);
+                SHK[171 + j].fetch_add(dt, Ordering::Relaxed);
+                if j == 0 && !self.proj_seen.insert(((base as u64) << 32) | idx as u64) {
+                    SHK[176].fetch_add(1, Ordering::Relaxed);
+                    SHK[177].fetch_add(dt, Ordering::Relaxed);
+                }
+            }
+            if let Some(f) = fr {
                 let r = self.apply_elims(f, &elims[pi + 1..])?;
                 return Ok((r, true));
             }
@@ -6956,6 +7046,7 @@ impl Worker {
             let all = r <= 63 && (self.used_mask(t) & ((1u64 << r) - 1)).count_ones() == self.eloc_of(env).1;
             if all {
                 if STATS { self.stats.infer_misses += 1; }
+                if KNOBS { self.sh_branch = 0; }
                 let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core_c(t, env, ls, check)? };
                 self.ifr_put(fi, t, env, ls, r, check);
                 return Ok(r);
@@ -6967,12 +7058,37 @@ impl Worker {
                     self.ifr_put(fi, t, env, ls, v, check);
                     return Ok(v);
                 }
+                // a shifted copy's check (`sh_get`); not past 63 variables
+                let sh = check && r <= 63 && sh_budget() != 0 && self.sh_on();
+                let mut shk = (0, 0);
+                if sh {
+                    let g = self.sh_get(t, u, ls);
+                    shk = self.sh_key;
+                    if let Some(v) = g {
+                        if STATS { self.stats.infer_hits += 1; }
+                        // release-da: every hit inferred again, the types equal
+                        #[cfg(debug_assertions)]
+                        {
+                            let w = self.infer_core(t, env, ls, check)?;
+                            assert!(self.defeq(v, w)?, "shift-free inference: term {t} in {env}: a type not the inferred one");
+                        }
+                        icache_put(&mut self.infer_u, ukey, v, check, self.cur_lp);
+                        self.ulog(Undo::InferU(ukey));
+                        self.ifr_put(fi, t, env, ls, v, check);
+                        return Ok(v);
+                    }
+                }
                 if STATS { self.stats.infer_misses += 1; }
-                let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core_c(t, env, ls, check)? };
-                icache_put(&mut self.infer_u, ukey, r, check, self.cur_lp);
+                if KNOBS { self.sh_branch = 1; }
+                let tk0 = self.ticks;
+                let r2 = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core_c(t, env, ls, check)? };
+                icache_put(&mut self.infer_u, ukey, r2, check, self.cur_lp);
                 self.ulog(Undo::InferU(ukey));
-                self.ifr_put(fi, t, env, ls, r, check);
-                return Ok(r);
+                self.ifr_put(fi, t, env, ls, r2, check);
+                if sh {
+                    self.sh_put(t, u, ls, r2, shk, self.ticks.wrapping_sub(tk0));
+                }
+                return Ok(r2);
             }
         }
         if let Some(v) = icache_hit(self.infer_cache.get(&ikey2(t, env, ls)), check, self.cur_lp) {
@@ -7047,6 +7163,7 @@ impl Worker {
             self.infer_chain(t, ls, check)?;
         }
         let tk0 = self.ticks;
+        if KNOBS { self.sh_branch = 2; }
         let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core_c(t, env, ls, check)? };
         if nkey != u64::MAX {
             self.nm.infer.insert(nkey, (r, self.ticks.wrapping_sub(tk0)));
@@ -7131,10 +7248,132 @@ impl Worker {
     fn infer_core_c(&mut self, t: u32, env: u32, ls: u32, check: bool) -> R<V> {
         #[cfg(feature = "cnt")]
         {
+            if std::env::var_os("SK_SH0").is_some() {
+                return self.infer_core(t, env, ls, check);
+            }
             return self.infer_core_cnt(t, env, ls, check);
         }
         #[cfg(not(feature = "cnt"))]
         self.infer_core(t, env, ls, check)
+    }
+    /// `sh_get`'s cost model: past SH_CALLS calls in the declaration the
+    /// table stays on only while the nodes its verifications walked, and
+    /// SH_CALL_NODES a call, stay within SH_PAY nodes a tick its hits
+    /// saved. Off is tried again, on a fresh sample, once the declaration
+    /// has run twice as long as when it went off (as the names site).
+    #[inline(always)]
+    fn sh_on(&mut self) -> bool {
+        if self.sh_off != 0 {
+            let now = self.ticks.wrapping_sub(self.decl_ticks0).max(1);
+            if now / 2 < self.sh_off {
+                return false;
+            }
+            (self.sh_calls, self.sh_spent, self.sh_saved, self.sh_off) = (0, 0, 0, 0);
+        }
+        if self.sh_calls >= SH_CALLS && self.sh_spent + SH_CALL_NODES * self.sh_calls > sh_pay() * self.sh_saved {
+            self.sh_off = self.ticks.wrapping_sub(self.decl_ticks0).max(1);
+            if KNOBS { SHK[8].fetch_add(1, Ordering::Relaxed); }
+            return false;
+        }
+        true
+    }
+    /// perf/rpylean-gap: a check-mode inference under an environment, by
+    /// shape. Lean's terms repeat a subterm at other binder depths, its
+    /// loose variables shifted (`f #3 #5` here, `f #4 #6` one binder
+    /// deeper): another term id, missed by every id-keyed cache. The
+    /// used-entries id `u` counts the variables from the lowest one read
+    /// (`used_env_id`), so a shifted copy reading the same values has the
+    /// same `u`; with a signature of the term (`sh_sig`), the level
+    /// substitution and the level-parameter list it keys `shr`. A hit is
+    /// used only after the stored term is checked to be this one shifted
+    /// (`eq_sh`): the same `u` then means the same values at the same
+    /// variables, so the two denote one term.
+    #[inline(never)]
+    fn sh_get(&mut self, t: u32, u: u32, ls: u32) -> Option<V> {
+        let r = self.trng(t);
+        let lo = (self.used_mask(t) & ((1u64 << r) - 1)).trailing_zeros();
+        let key = self.sh_sig(t, u, ls, lo);
+        self.sh_key = (key, lo);
+        let e = self.shr[(key >> 20) as usize & self.dmm.shr];
+        self.sh_calls += 1;
+        if KNOBS { SHK[0].fetch_add(1, Ordering::Relaxed); }
+        if e[0] != (key >> 40) as u32 || e[1] != self.cgen || e[2] != u || e[3] != ls || e[4] != self.cur_lp {
+            return None;
+        }
+        if KNOBS { SHK[3].fetch_add(1, Ordering::Relaxed); }
+        self.sh_left = 4 * sh_budget();
+        let ok = self.eq_sh(e[5], t, 0, lo as i64 - (e[6] & 63) as i64);
+        self.sh_spent += (4 * sh_budget() - self.sh_left) as u64;
+        if KNOBS { SHK[6].fetch_add((4 * sh_budget() - self.sh_left) as u64, Ordering::Relaxed); }
+        if !ok || sh_nohit() {
+            if KNOBS && !ok { SHK[7].fetch_add(1, Ordering::Relaxed); }
+            return None;
+        }
+        if KNOBS { SHK[4].fetch_add(1, Ordering::Relaxed); }
+        self.sh_saved += (e[6] >> 6) as u64;
+        Some(e[7])
+    }
+    /// The type `v` of `t` (check mode, used-entries id `u`) into `shr`.
+    #[inline(never)]
+    /// (`sh_get` of the same call made `sh_key`; the inference between
+    /// changes no field it reads: it is the call's own)
+    fn sh_put(&mut self, t: u32, u: u32, ls: u32, v: V, (key, lo): (u64, u32), ticks: u32) {
+        let x = lo | ticks.min((1 << 26) - 1) << 6;
+        self.shr[(key >> 20) as usize & self.dmm.shr] = [(key >> 40) as u32, self.cgen, u, ls, self.cur_lp, t, x, v];
+    }
+    /// A signature of `t` (lowest variable `lo`) that a shifted copy
+    /// shares: the kind; an application's arity, its head (closed: by id;
+    /// a variable: from `lo`) and each argument (closed: by id; else its
+    /// kind and variables from `lo`).
+    #[inline(always)]
+    fn sh_sig(&self, t: u32, u: u32, ls: u32, lo: u32) -> u64 {
+        let k = self.tk(t);
+        let mut key = hmix(hmix(hmix(k as u64, u as u64), ls as u64), self.cur_lp as u64);
+        if k == APP {
+            let mut f = t;
+            let mut n = 0u64;
+            while self.tk(f) == APP {
+                if sh_mode() == 3 {
+                    let a = self.tb(f);
+                    let ar = self.trng(a);
+                    let ak = if ar == 0 {
+                        a as u64
+                    } else {
+                        let am = if ar > 63 { u64::MAX } else { (self.used_mask(a) & ((1u64 << ar) - 1)) >> lo };
+                        hmix((1u64 << 40) | self.tk(a) as u64, am)
+                    };
+                    key = hmix(key, ak);
+                }
+                f = self.ta(f);
+                n += 1;
+            }
+            let hk = if self.tk(f) == BVAR { (1u64 << 40) | (self.ta(f) - lo) as u64 } else if self.trng(f) == 0 { f as u64 } else { 1 << 41 };
+            key = hmix(hmix(key, n), hk);
+        }
+        key
+    }
+    /// `b` is `a` with its loose variables at or past `c` moved by `k`, at
+    /// most `sh_left` nodes walked (false past it). Subterms with no
+    /// variable at or past the cut must be one term id; a node's loose
+    /// range moves by `k` (which also decides a variable).
+    fn eq_sh(&mut self, a: u32, b: u32, c: u32, k: i64) -> bool {
+        let na = self.node(a);
+        if na.rng as u32 <= c {
+            return a == b;
+        }
+        let nb = self.node(b);
+        if na.kind != nb.kind || nb.rng as i64 != na.rng as i64 + k || self.sh_left == 0 {
+            return false;
+        }
+        self.sh_left -= 1;
+        match na.kind {
+            BVAR => true,
+            APP => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c, k),
+            PROJ => na.b == nb.b && self.proj_name(a) == self.proj_name(b) && self.eq_sh(na.a, nb.a, c, k),
+            LET => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c, k) && self.eq_sh(self.let_body(a), self.let_body(b), c + 1, k),
+            x if is_lam(x) || is_pi(x) => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c + 1, k),
+            _ => false,
+        }
     }
     #[cfg(feature = "cnt")]
     #[inline(never)]
@@ -7162,14 +7401,59 @@ impl Worker {
         } else if !open {
             k(1169, 1);
         }
-        let (m0, r0) = (self.cnt_in_miss, self.cnt_in_rep);
+        // shape census (slots 1176..1199): key = shift-free shape of t +
+        // used values by offset + ls + mode/lp
+        let mut rep2 = 0u8;
+        let mut key2 = None;
+        let mut sh_bucket = 0usize;
+        if open && !self.cnt_in_rep2 {
+            k(if check { 1176 } else { 1177 }, 1);
+            let n0 = self.nm.sh_nodes;
+            let mw0 = self.nm.sh_main_nodes;
+            let kr = self.sh_key(t, env, ls, check);
+            let nn = self.nm.sh_nodes - n0;
+            k(1060, self.nm.sh_main_nodes - mw0);
+            sh_bucket = (64 - nn.leading_zeros()).min(10) as usize;
+            k(1062 + sh_bucket, 1);
+            k(1073 + sh_bucket, nn);
+            match kr {
+                Some((kk, lo)) => {
+                    let prev = if let Some(&p) = self.nm.sh_decl.get(&kk) { rep2 = 1; p } else if let Some(&p) = self.nm.sh_sess.get(&kk) { rep2 = 2; p } else { (NONE, NONE, NONE) };
+                    if rep2 != 0 {
+                        if prev.0 == t { k(1190, 1); }
+                        if t < self.mlen { k(1191, 1); }
+                        // verify: same shape after the shift, same values
+                        self.nm.sh_budget = 1 << 14;
+                        let sh = lo as i64 - prev.2 as i64;
+                        let ok = self.eq_sh_c(prev.0, t, 0, sh) == Some(true);
+                        if !ok { k(1192, 1); rep2 = 0; }
+                    }
+                    key2 = Some((kk, lo));
+                }
+                None => k(1178, 1),
+            }
+        }
+        let (m0, r0, r20) = (self.cnt_in_miss, self.cnt_in_rep, self.cnt_in_rep2);
         self.cnt_in_miss = true;
         if rep != 0 { self.cnt_in_rep = true; }
+        if rep2 != 0 { self.cnt_in_rep2 = true; }
         let t0 = self.ticks;
         let r = self.infer_core(t, env, ls, check);
         let dt = self.ticks.wrapping_sub(t0) as u64;
         self.cnt_in_miss = m0;
         self.cnt_in_rep = r0;
+        self.cnt_in_rep2 = r20;
+        let b = if check { 1180 } else { 1184 };
+        match rep2 {
+            1 => { k(b, 1); k(b + 1, dt); }
+            2 => { k(b + 2, 1); k(b + 3, dt); }
+            _ => {}
+        }
+        if rep2 != 0 { k(1084 + sh_bucket, dt); }
+        if let (Some((kk, lo)), Ok(_)) = (key2, &r) {
+            self.nm.sh_decl.entry(kk).or_insert((t, env, lo));
+            self.nm.sh_sess.entry(kk).or_insert((t, env, lo));
+        }
         if outer { k(if open { 1161 } else { 1170 }, dt); }
         match rep {
             1 => { k(1162, 1); k(1163, dt); }
@@ -7181,6 +7465,118 @@ impl Worker {
             self.nm.cnt_sess.entry(kk).or_insert(t);
         }
         r
+    }
+
+    /// feature `cnt`: the shift-free key of an open inference: the shape
+    /// of `t` (loose variables by offset from the lowest) and the values
+    /// read, by offset; None past 63 variables or the node budget
+    #[cfg(feature = "cnt")]
+    fn sh_key(&mut self, t: u32, env: u32, ls: u32, check: bool) -> Option<(u64, u32)> {
+        let r = self.trng(t);
+        if r == 0 || r > 63 {
+            return None;
+        }
+        self.nm.sh_budget = 1 << 14;
+        let (h, lo) = self.sh_h(t, 0)?;
+        let mut key = hmix(hmix(h, ls as u64), if check { self.cur_lp as u64 } else { 1 << 40 });
+        let mut m = self.used_mask(t) & ((1u64 << r) - 1);
+        while m != 0 {
+            let i = m.trailing_zeros();
+            m &= m - 1;
+            key = hmix(hmix(key, (i - lo) as u64), self.env_at(env, i)? as u64);
+        }
+        Some((key, lo))
+    }
+    /// feature `cnt`: (hash, lowest loose index at or past `c`) of `s`,
+    /// variables below `c` bound inside the root, the rest by offset from
+    /// the lowest (shift-free)
+    #[cfg(feature = "cnt")]
+    fn sh_h(&mut self, s: u32, c: u32) -> Option<(u64, u32)> {
+        let r = self.trng(s);
+        if r <= c {
+            return Some((hmix(0x5157, s as u64), NONE));
+        }
+        if r > 63 {
+            return None;
+        }
+        let lo = c + ((self.used_mask(s) & ((1u64 << r) - 1)) >> c).trailing_zeros();
+        let mk = ((s as u64) << 32) | c as u64;
+        if s < self.mlen && sh_persist() {
+            if let Some(&x) = self.nm.sh_main.get(&mk) {
+                THUNK_KINDS[1188].fetch_add(1, Ordering::Relaxed);
+                return Some(x);
+            }
+        } else if let Some(&x) = self.nm.sh_memo.get(&mk) {
+            THUNK_KINDS[1188].fetch_add(1, Ordering::Relaxed);
+            return Some(x);
+        }
+        if self.nm.sh_budget == 0 {
+            return None;
+        }
+        self.nm.sh_budget -= 1;
+        self.nm.sh_nodes += 1;
+        if s < self.mlen { self.nm.sh_main_nodes += 1; }
+        THUNK_KINDS[1189].fetch_add(1, Ordering::Relaxed);
+        let off = |x: u32, adj: u32| -> u64 { if x == NONE { u64::MAX } else { (x - adj - lo) as u64 } };
+        let k = self.tk(s);
+        let h = match k {
+            BVAR => hmix(0xB0, 0),
+            APP => {
+                let (hf, lf) = self.sh_h(self.ta(s), c)?;
+                let (ha, la) = self.sh_h(self.tb(s), c)?;
+                hmix(hmix(hmix(hmix(3, hf), off(lf, 0)), ha), off(la, 0))
+            }
+            PROJ => {
+                let (ha, la) = self.sh_h(self.ta(s), c)?;
+                hmix(hmix(hmix(hmix(15, self.tb(s) as u64), self.proj_name(s) as u64), ha), off(la, 0))
+            }
+            LET => {
+                let (h1, l1) = self.sh_h(self.ta(s), c)?;
+                let (h2, l2) = self.sh_h(self.tb(s), c)?;
+                let (h3, l3) = self.sh_h(self.let_body(s), c + 1)?;
+                hmix(hmix(hmix(hmix(hmix(hmix(hmix(12, h1), off(l1, 0)), h2), off(l2, 0)), h3), off(l3, 1)), 0)
+            }
+            _ if is_lam(k) || is_pi(k) => {
+                let (h1, l1) = self.sh_h(self.ta(s), c)?;
+                let (h3, l3) = self.sh_h(self.tb(s), c + 1)?;
+                hmix(hmix(hmix(hmix(k as u64, h1), off(l1, 0)), h3), off(l3, 1))
+            }
+            _ => return None,
+        };
+        if s < self.mlen && sh_persist() { self.nm.sh_main.insert(mk, (h, lo)); } else { self.nm.sh_memo.insert(mk, (h, lo)); }
+        Some((h, lo))
+    }
+    /// feature `cnt`: `b` is `a` with its variables at or past `c` moved by
+    /// `k` (None over the budget)
+    #[cfg(feature = "cnt")]
+    fn eq_sh_c(&mut self, a: u32, b: u32, c: u32, k: i64) -> Option<bool> {
+        if a == b && (k == 0 || self.trng(a) <= c) {
+            return Some(true);
+        }
+        if self.nm.sh_budget == 0 {
+            return None;
+        }
+        self.nm.sh_budget -= 1;
+        THUNK_KINDS[1193].fetch_add(1, Ordering::Relaxed);
+        let (ka, kb) = (self.tk(a), self.tk(b));
+        if ka != kb {
+            return Some(false);
+        }
+        if self.trng(a) <= c || self.trng(b) <= c {
+            // closed below the cut: one id only (conservative)
+            return Some(a == b);
+        }
+        Some(match ka {
+            BVAR => {
+                let (i, j) = (self.ta(a), self.ta(b));
+                if i < c { i == j } else { j as i64 == i as i64 + k }
+            }
+            APP => self.eq_sh_c(self.ta(a), self.ta(b), c, k)? && self.eq_sh_c(self.tb(a), self.tb(b), c, k)?,
+            PROJ => self.tb(a) == self.tb(b) && self.proj_name(a) == self.proj_name(b) && self.eq_sh_c(self.ta(a), self.ta(b), c, k)?,
+            LET => self.eq_sh_c(self.ta(a), self.ta(b), c, k)? && self.eq_sh_c(self.tb(a), self.tb(b), c, k)? && self.eq_sh_c(self.let_body(a), self.let_body(b), c + 1, k)?,
+            _ if is_lam(ka) || is_pi(ka) => self.eq_sh_c(self.ta(a), self.ta(b), c, k)? && self.eq_sh_c(self.tb(a), self.tb(b), c + 1, k)?,
+            _ => false,
+        })
     }
 
     fn infer_core(&mut self, t: u32, env: u32, ls: u32, check: bool) -> R<V> {
@@ -7438,9 +7834,13 @@ impl Worker {
         } else {
             0
         };
+        // perf/rpylean-gap: the variables from the lowest one read (a
+        // shifted copy reading the same values has the same id, `sh_get`);
+        // the mask is never 0 (bit 0 set), the wide keys' is
+        let un = if sh_budget() != 0 { u >> u.trailing_zeros() } else { u };
         let mut key: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
-        key.push(u as u32);
-        key.push((u >> 32) as u32);
+        key.push(un as u32);
+        key.push((un >> 32) as u32);
         let mut m = u;
         while m != 0 {
             let i = m.trailing_zeros();
@@ -11378,19 +11778,94 @@ const PDM_MASK: usize = (1 << 14) - 1;
 const DM_MAX: i32 = 1;
 const DM_MIN: i32 = -3;
 #[derive(Clone, Copy)]
-struct DmMasks { pdm: usize, udm: usize, tdm: usize, cdm: usize, ifr: usize, lam: usize, cll: usize, lsub: usize }
+struct DmMasks { pdm: usize, udm: usize, tdm: usize, cdm: usize, ifr: usize, lam: usize, cll: usize, lsub: usize, shr: usize }
 impl DmMasks {
     fn for_shift(s: i32) -> DmMasks {
         let m = |slots: usize| -> usize { (if s >= 0 { slots << s } else { slots >> -s }).max(64) - 1 };
         DmMasks {
             pdm: m(PDM_MASK + 1), udm: m(UDM_MASK + 1), tdm: m(TDM_MASK + 1), cdm: m(1 << CDM_BITS),
             ifr: m(1 << IFR_BITS), lam: m(LAM_DM_MASK + 1), cll: m(CLL_MASK + 1), lsub: m(LSUB_MASK + 1),
+            shr: m(1 << SHR_BITS),
         }
     }
 }
 /// Bytes of the direct-mapped tables at shift 0.
 const DM_BASE_BYTES: u64 = ((PDM_MASK + 1) * 20 + (UDM_MASK + 1) * 20 + (TDM_MASK + 1) * 32 + (1 << CDM_BITS) * 20
-    + (1 << IFR_BITS) * 24 + (LAM_DM_MASK + 1) * 24 + (CLL_MASK + 1) * 16 + (LSUB_MASK + 1) * 16) as u64;
+    + (1 << IFR_BITS) * 24 + (LAM_DM_MASK + 1) * 24 + (CLL_MASK + 1) * 16 + (LSUB_MASK + 1) * 16
+    + if SH_IN_DM { (1 << SHR_BITS) * 32 } else { 0 }) as u64;
+/// knobs: shift-free inference counters (calls, nodes, no shape, tag
+/// matches, hits, miss ticks, verify nodes, verify fails, memo hits)
+pub static SHK: [std::sync::atomic::AtomicU64; 200] = [const { std::sync::atomic::AtomicU64::new(0) }; 200];
+/// perf/rpylean-gap: shift-free inference tables (slots at shift 0)
+const SHR_BITS: u32 = 12;
+/// whether they count in the L2 budget of the direct tables
+const SH_IN_DM: bool = false;
+/// nodes a verification walks at most, over 4 (`sh_get`). 0: off (the
+/// default; knobs SK_SH_B=64 turns it on). Measured 12-10: taylor, cedar,
+/// cslib -1.5..-2.2% instructions, Mathlib +0.2..+1.2% and cycles up to
+/// +8%: the verification walk costs about what it saves.
+const SH_BUDGET: u32 = 0;
+#[inline(always)]
+fn cntvct() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) v) };
+        return v;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+fn sh_mode() -> u32 {
+    if !KNOBS {
+        return 2;
+    }
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SK_SH_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+}
+/// knobs, measurement only (unsound): hits without the verification walk
+fn sh_noverify() -> bool {
+    if !KNOBS {
+        return false;
+    }
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var_os("SK_SH_NOVERIFY").is_some())
+}
+fn sh_nohit() -> bool {
+    if !KNOBS {
+        return false;
+    }
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var_os("SK_SH_NOHIT").is_some())
+}
+/// `sh_on`: calls before the cost model decides, the nodes a call counts
+/// as, nodes walked a saved tick pays for
+const SH_CALLS: u64 = 256;
+const SH_CALL_NODES: u64 = 4;
+const SH_PAY: u64 = 16;
+fn sh_pay() -> u64 {
+    if !KNOBS {
+        return SH_PAY;
+    }
+    static M: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SK_SH_PAY").ok().and_then(|v| v.parse().ok()).unwrap_or(SH_PAY))
+}
+/// knobs (idea 7): SK_LAM_FV fuel for the walk of a recorded lambda type
+/// that mentions variables (0: not recorded, the release rule)
+fn lam_fv_fuel() -> u32 {
+    if !KNOBS {
+        return 0;
+    }
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SK_LAM_FV").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+fn sh_budget() -> u32 {
+    if !KNOBS {
+        return SH_BUDGET;
+    }
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SK_SH_B").ok().and_then(|v| v.parse().ok()).unwrap_or(SH_BUDGET))
+}
 /// The L2 cache of one cluster of performance cores, the cores sharing it,
 /// and the clusters (macOS: hw.perflevel0.*; Linux: cpu0's index2 in sysfs;
 /// else 1 MiB per core).
@@ -11497,6 +11972,11 @@ struct Args {
 
 
 const SESSION_MIB: usize = 8;
+#[cfg(feature = "cnt")]
+fn sh_persist() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SK_SHP").is_ok())
+}
 /// SESSION_MIB, or SK_SESSION_MIB (feature `knobs`)
 fn session_mib() -> usize {
     if !KNOBS {

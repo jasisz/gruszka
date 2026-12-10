@@ -64,6 +64,22 @@ pub struct Names {
     pub cnt_decl: FxHashMap<u64, u32>,
     #[cfg(feature = "cnt")]
     pub cnt_sess: FxHashMap<u64, u32>,
+    /// feature `cnt`: shift-free shape keys of open misses (decl / session)
+    /// -> (term, env, lo); the shape memo (term, cut) -> (hash, lo)
+    #[cfg(feature = "cnt")]
+    pub sh_decl: FxHashMap<u64, (u32, u32, u32)>,
+    #[cfg(feature = "cnt")]
+    pub sh_sess: FxHashMap<u64, (u32, u32, u32)>,
+    #[cfg(feature = "cnt")]
+    pub sh_memo: FxHashMap<u64, (u64, u32)>,
+    #[cfg(feature = "cnt")]
+    pub sh_budget: u32,
+    #[cfg(feature = "cnt")]
+    pub sh_main: FxHashMap<u64, (u64, u32)>,
+    #[cfg(feature = "cnt")]
+    pub sh_nodes: u64,
+    #[cfg(feature = "cnt")]
+    pub sh_main_nodes: u64,
     pub calls: u64,
     pub made: u64,
     pub term_flushes: u64,
@@ -123,6 +139,8 @@ impl Names {
         clr(&mut self.eq);
         #[cfg(feature = "cnt")]
         self.cnt_decl.clear();
+        #[cfg(feature = "cnt")]
+        self.sh_decl.clear();
         self.dirty = false;
         self.icalls = 0;
         self.ioff = 0;

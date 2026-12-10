@@ -1431,11 +1431,24 @@ pub fn run() {
     }
     #[cfg(feature = "cnt")]
     natcnt::report();
+    if tc::KNOBS && std::env::var_os("SK_SH_STATS").is_some() {
+        let g = |i: usize| tc::SHK[i].load(Ordering::Relaxed);
+        eprintln!("SHK calls {} nodes {} noshape {} tagmatch {} hits {} miss-ticks {} verify-nodes {} verify-fail {} offs {} wouldhit-timer {}", g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9));
+        eprintln!("CANONARG outer-arg-thunks {} timer {} (24 MHz) thm-headed {} timer {}", g(161), g(160), g(163), g(162));
+        eprintln!("PROJRED const-defn->ctor {} timer {} | other->ctor {} timer {} | stuck {} timer {} | const-defn repeat (value,idx) in session {} timer {}", g(170), g(171), g(172), g(173), g(174), g(175), g(176), g(177));
+        eprintln!("LAMFV recorded-with-fv {} lam_type_at-hits {} rejected-mentions-y {}", g(150), g(151), g(152));
+        eprintln!("SHBR calls all {} used {} other {} | hits all {} used {} other {}", g(110), g(111), g(112), g(100), g(101), g(102));
+        for c in 0..20 { if g(20 + c) > 0 { eprintln!("SHC kind {} used {} misses {} timer {} would {} wtimer {}", c / 4, c % 4, g(20 + c), g(40 + c), g(60 + c), g(80 + c)); } }
+    }
     #[cfg(feature = "cnt")]
     {
         let g = |i: usize| tc::THUNK_KINDS[i].load(Ordering::Relaxed);
         eprintln!("H1 open-check-misses {} ticks(outer) {} rep-decl {} ticks {} rep-sess {} ticks {} unnamed {} | closed-misses {} ticks(outer) {} | all-decl-ticks {} | H3 ifr-lp-other {} ifr-lp-inferonly {} | sessions {} | rep-decl same-term {} other-term {}",
             g(1160), g(1161), g(1162), g(1163), g(1164), g(1165), g(1166), g(1169), g(1170), g(1167), g(1168), g(1171), g(1172), g(1173), g(1174));
+        eprintln!("SH open check {} infer {} nokey {} | check rep-decl {} ticks {} rep-sess {} ticks {} | infer rep-decl {} ticks {} rep-sess {} ticks {} | memo-hits {} nodes {} eq-nodes {} | rep same-t {} main {} verify-fail {}",
+            g(1176), g(1177), g(1178), g(1180), g(1181), g(1182), g(1183), g(1184), g(1185), g(1186), g(1187), g(1188), g(1189), g(1193), g(1190), g(1191), g(1192));
+        eprintln!("SH main-nodes {}", g(1060));
+        for b in 0..11 { if g(1062 + b) > 0 { eprintln!("SHB nodes<2^{b} misses {} nodes {} rep-ticks {}", g(1062 + b), g(1073 + b), g(1084 + b)); } }
     }
     // before the verdict: `finish` exits at the first failure. A full check
     // writes its outcomes, rejections included. A check with carried
