@@ -7302,7 +7302,7 @@ impl Worker {
         }
         if KNOBS { SHK[3].fetch_add(1, Ordering::Relaxed); }
         self.sh_left = 4 * sh_budget();
-        let ok = self.eq_sh(e[5], t, 0, lo as i64 - (e[6] & 63) as i64);
+        let ok = sh_noverify() || self.eq_sh(e[5], t, 0, lo as i64 - (e[6] & 63) as i64);
         self.sh_spent += (4 * sh_budget() - self.sh_left) as u64;
         if KNOBS { SHK[6].fetch_add((4 * sh_budget() - self.sh_left) as u64, Ordering::Relaxed); }
         if !ok || sh_nohit() {
