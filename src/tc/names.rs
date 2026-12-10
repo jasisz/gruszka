@@ -58,6 +58,12 @@ pub struct Names {
     pub fuel: u32,
     pub hits: [u64; 6],
     pub nones: u64,
+    /// feature `cnt`: (name, level-parameter list) of the open check-mode
+    /// inferences missed in this declaration / this session
+    #[cfg(feature = "cnt")]
+    pub cnt_decl: FxHashMap<u64, u32>,
+    #[cfg(feature = "cnt")]
+    pub cnt_sess: FxHashMap<u64, u32>,
     pub calls: u64,
     pub made: u64,
     pub term_flushes: u64,
@@ -115,6 +121,8 @@ impl Names {
         clr(&mut self.unfold);
         clr(&mut self.infer);
         clr(&mut self.eq);
+        #[cfg(feature = "cnt")]
+        self.cnt_decl.clear();
         self.dirty = false;
         self.icalls = 0;
         self.ioff = 0;
@@ -133,6 +141,8 @@ impl Names {
             return;
         }
         self.nodes = FxHashMap::default();
+        #[cfg(feature = "cnt")]
+        self.cnt_sess.clear();
         self.flags = Vec::new();
         self.peq = FxHashMap::default();
         self.peq_heads = FxHashSet::default();

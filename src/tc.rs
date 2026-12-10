@@ -1407,6 +1407,10 @@ pub struct Worker {
     p2_on: bool,
     p2_unfolds0: u64,
     nm: names::Names,
+    #[cfg(feature = "cnt")]
+    cnt_in_miss: bool,
+    #[cfg(feature = "cnt")]
+    cnt_in_rep: bool,
     /// p2 threshold base: values in the session when the declaration began
     p2_vals0: u64,
     // ---- milestone 10: sessions (see STATUS.md)
@@ -1844,6 +1848,10 @@ impl Worker {
             p2_on: false,
             p2_unfolds0: 0,
             nm: names::Names::default(),
+            #[cfg(feature = "cnt")]
+            cnt_in_miss: false,
+            #[cfg(feature = "cnt")]
+            cnt_in_rep: false,
             cll_memo: Default::default(),
             cll_dm: vec![[0; 4]; (CLL_MASK + 1) << DM_MAX],
             lsub_dm: vec![[0; 4]; (LSUB_MASK + 1) << DM_MAX],
@@ -2310,6 +2318,8 @@ impl Worker {
         self.dmm = DmMasks::for_shift(dm_shift(self.shared.active.load(Ordering::Relaxed)));
         self.cgen_bump();
         self.stats.sess_resets += 1;
+        #[cfg(feature = "cnt")]
+        { self.nm.cnt_sess.clear(); THUNK_KINDS[1172].fetch_add(1, Ordering::Relaxed); }
         self.lam_any = false;
         self.sess_len = 0;
         if self.ll.len() + self.lss.len() + self.lv.len() > self.lvl_flush {
@@ -2359,6 +2369,8 @@ impl Worker {
 
     /// Clears everything that depends on the declaration being checked.
     pub fn reset(&mut self, d: u32) {
+        #[cfg(feature = "cnt")]
+        THUNK_KINDS[1167].fetch_add(self.ticks.wrapping_sub(self.decl_ticks0) as u64, Ordering::Relaxed);
         self.arena_full = false;
         // milestone 36: no region is open between declarations
         self.reg_vm = 0;
@@ -2371,7 +2383,7 @@ impl Worker {
             || (self.sess_last != u32::MAX && d <= self.sess_last)
             || (self.sess_decls != 0 && self.sess_len >= self.sess_decls)
             || lvl_big
-            || self.sess_bytes() > SESSION_MIB << 20;
+            || self.sess_bytes() > session_mib() << 20;
         if end {
             self.new_session(d);
             self.sess_end = false;
@@ -6922,6 +6934,10 @@ impl Worker {
         if env != EMPTY {
             let fi = (hmix(hmix(t as u64, env as u64), ls as u64) >> 20) as usize & self.dmm.ifr;
             let f = self.ifr[fi];
+            #[cfg(feature = "cnt")]
+            if check && f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && f[5] != self.cur_lp {
+                THUNK_KINDS[if f[5] == NONE { 1171 } else { 1168 }].fetch_add(1, Ordering::Relaxed);
+            }
             if f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && (!check || f[5] == self.cur_lp) {
                 if STATS { self.stats.infer_hits += 1; }
                 // release-da: every hit inferred again, the types equal
@@ -6940,7 +6956,7 @@ impl Worker {
             let all = r <= 63 && (self.used_mask(t) & ((1u64 << r) - 1)).count_ones() == self.eloc_of(env).1;
             if all {
                 if STATS { self.stats.infer_misses += 1; }
-                let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core(t, env, ls, check)? };
+                let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core_c(t, env, ls, check)? };
                 self.ifr_put(fi, t, env, ls, r, check);
                 return Ok(r);
             } else if let Some(u) = self.used_env_id(t, env) {
@@ -6952,7 +6968,7 @@ impl Worker {
                     return Ok(v);
                 }
                 if STATS { self.stats.infer_misses += 1; }
-                let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core(t, env, ls, check)? };
+                let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core_c(t, env, ls, check)? };
                 icache_put(&mut self.infer_u, ukey, r, check, self.cur_lp);
                 self.ulog(Undo::InferU(ukey));
                 self.ifr_put(fi, t, env, ls, r, check);
@@ -7031,7 +7047,7 @@ impl Worker {
             self.infer_chain(t, ls, check)?;
         }
         let tk0 = self.ticks;
-        let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core(t, env, ls, check)? };
+        let r = if env == self.kb_env && check && ls == 0 { self.infer_known(t, env)? } else { self.infer_core_c(t, env, ls, check)? };
         if nkey != u64::MAX {
             self.nm.infer.insert(nkey, (r, self.ticks.wrapping_sub(tk0)));
             self.ulog(Undo::NmInfer(nkey));
@@ -7105,6 +7121,66 @@ impl Worker {
             self.infer(u, EMPTY, ls, check)?;
         }
         Ok(())
+    }
+
+    /// infer_core at a cache miss of `infer_full`; under feature `cnt` the
+    /// shifted-copy census (slots 1160..1174): an open check-mode miss whose
+    /// term, named (`name_t_f`, shift-free), was already inferred under the
+    /// same level parameters in this declaration or session
+    #[inline(always)]
+    fn infer_core_c(&mut self, t: u32, env: u32, ls: u32, check: bool) -> R<V> {
+        #[cfg(feature = "cnt")]
+        {
+            return self.infer_core_cnt(t, env, ls, check);
+        }
+        #[cfg(not(feature = "cnt"))]
+        self.infer_core(t, env, ls, check)
+    }
+    #[cfg(feature = "cnt")]
+    #[inline(never)]
+    fn infer_core_cnt(&mut self, t: u32, env: u32, ls: u32, check: bool) -> R<V> {
+        let k = |i: usize, n: u64| { THUNK_KINDS[i].fetch_add(n, Ordering::Relaxed); };
+        let outer = !self.cnt_in_miss;
+        let open = env != EMPTY;
+        let mut rep = 0u8;
+        let mut key = None;
+        if check && open {
+            k(1160, 1);
+            if !self.cnt_in_rep {
+                let fuel = self.nm.fuel;
+                match self.name_t_f(t, env, ls, 4096) {
+                    Some(n) => {
+                        let kk = ((n as u64) << 32) | self.cur_lp as u64;
+                        let prev = if let Some(&p) = self.nm.cnt_decl.get(&kk) { rep = 1; p } else if let Some(&p) = self.nm.cnt_sess.get(&kk) { rep = 2; p } else { NONE };
+                        if rep == 1 { k(if prev == t { 1173 } else { 1174 }, 1); }
+                        key = Some(kk);
+                    }
+                    None => k(1166, 1),
+                }
+                self.nm.fuel = fuel;
+            }
+        } else if !open {
+            k(1169, 1);
+        }
+        let (m0, r0) = (self.cnt_in_miss, self.cnt_in_rep);
+        self.cnt_in_miss = true;
+        if rep != 0 { self.cnt_in_rep = true; }
+        let t0 = self.ticks;
+        let r = self.infer_core(t, env, ls, check);
+        let dt = self.ticks.wrapping_sub(t0) as u64;
+        self.cnt_in_miss = m0;
+        self.cnt_in_rep = r0;
+        if outer { k(if open { 1161 } else { 1170 }, dt); }
+        match rep {
+            1 => { k(1162, 1); k(1163, dt); }
+            2 => { k(1164, 1); k(1165, dt); }
+            _ => {}
+        }
+        if let (Some(kk), Ok(_)) = (key, &r) {
+            self.nm.cnt_decl.entry(kk).or_insert(t);
+            self.nm.cnt_sess.entry(kk).or_insert(t);
+        }
+        r
     }
 
     fn infer_core(&mut self, t: u32, env: u32, ls: u32, check: bool) -> R<V> {
@@ -11421,6 +11497,14 @@ struct Args {
 
 
 const SESSION_MIB: usize = 8;
+/// SESSION_MIB, or SK_SESSION_MIB (feature `knobs`)
+fn session_mib() -> usize {
+    if !KNOBS {
+        return SESSION_MIB;
+    }
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SK_SESSION_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(SESSION_MIB))
+}
 /// milestone 29: wide used-entry keys (`used_env_id_wide`): at most this
 /// many variables, found within this many nodes
 const WIDE_K: usize = 8;

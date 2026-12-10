@@ -1431,6 +1431,12 @@ pub fn run() {
     }
     #[cfg(feature = "cnt")]
     natcnt::report();
+    #[cfg(feature = "cnt")]
+    {
+        let g = |i: usize| tc::THUNK_KINDS[i].load(Ordering::Relaxed);
+        eprintln!("H1 open-check-misses {} ticks(outer) {} rep-decl {} ticks {} rep-sess {} ticks {} unnamed {} | closed-misses {} ticks(outer) {} | all-decl-ticks {} | H3 ifr-lp-other {} ifr-lp-inferonly {} | sessions {} | rep-decl same-term {} other-term {}",
+            g(1160), g(1161), g(1162), g(1163), g(1164), g(1165), g(1166), g(1169), g(1170), g(1167), g(1168), g(1171), g(1172), g(1173), g(1174));
+    }
     // before the verdict: `finish` exits at the first failure. A full check
     // writes its outcomes, rejections included. A check with carried
     // outcomes writes only when every declaration it checked was accepted:
