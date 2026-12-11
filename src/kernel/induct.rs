@@ -23,8 +23,8 @@
 //! constructors are J's at those parameters, and every check runs on the
 //! enlarged block directly in that restored form.
 
-use crate::env::*;
-use crate::tc::*;
+use super::env::*;
+use super::tc::*;
 
 /// A type of the (enlarged) block.
 #[derive(Clone)]
@@ -580,7 +580,7 @@ impl Worker {
         // rejected that), so the binders stand for anything
         let mut g = self.genv(e)?;
         if depth > 0 {
-            let dummy = self.intern(Val::Sort(crate::level::ZERO))?;
+            let dummy = self.intern(Val::Sort(super::level::ZERO))?;
             for _ in 0..depth {
                 g = self.push_env(dummy, g);
             }
@@ -870,7 +870,7 @@ impl Worker {
                     k if is_pi(k) && stop_pi => return Ok(Rh::Pi(t, e, ls)),
                     k if is_lam(k) || is_pi(k) => {
                         let v = if self.has_site(ind, c, 0)? {
-                            let dummy = self.intern(Val::Sort(crate::level::ZERO))?;
+                            let dummy = self.intern(Val::Sort(super::level::ZERO))?;
                             let y = self.fresh(dummy)?;
                             let Val::Neu { head: Head::FVar(i), .. } = self.val(y) else { unreachable!() };
                             self.ind_memo.abs.push((i, c));
@@ -1384,7 +1384,7 @@ impl Worker {
         }
 
         // ---- nested occurrences: auxiliary types, until none is new
-        let dummy = self.mk(Val::Sort(crate::level::ZERO))?;
+        let dummy = self.mk(Val::Sort(super::level::ZERO))?;
         let mut q = 0;
         while q < ind.types.len() {
             for c in ind.types[q].ctors.clone() {
@@ -1724,7 +1724,7 @@ impl Worker {
             if lp != ilp {
                 return reject("recursor universe parameters must be the inductive's");
             }
-            crate::level::ZERO
+            super::level::ZERO
         } else {
             if lp.len() != ilp.len() + 1 || lp[1..] != ilp[..] || ilp.contains(&lp[0]) {
                 return reject("recursor universe parameters must be a fresh motive universe and the inductive's");
@@ -2321,7 +2321,7 @@ impl Worker {
 
     /// A variable for a binder entered on both sides of a comparison.
     fn sx_var(&mut self) -> R<V> {
-        let d = self.mk(Val::Sort(crate::level::ZERO))?;
+        let d = self.mk(Val::Sort(super::level::ZERO))?;
         self.fresh(d)
     }
 

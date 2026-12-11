@@ -9,7 +9,7 @@
 //! - Literals are copied out of the file into owned tables.
 //! - Proof blocks stay lazy (`BlockRef`), decoded per worker.
 
-use crate::nat::{BigUint, NatExt};
+use super::nat::{BigUint, NatExt};
 use rustc_hash::FxHashMap;
 use susz::read::{BlockRef, Component, Decl, Expr, Hints, Level, Ref, State, Visit};
 pub use susz::read::IndFlags;
@@ -794,10 +794,10 @@ impl ConstInfo {
 // ---------------------------------------------------------------------------
 // Kompot traces (docs/kompot.md of the susz crate, sections 5, 6, 8.1)
 
-/// Traces are recorded only by the checker built with the tracer
-/// (`gruszka_trace`, kernels/trace); in the plain one every recording test
+/// Traces are recorded only by the tracing copy of the checker
+/// (src/trace.rs); in the plain one (src/plain.rs) every recording test
 /// is a constant false.
-pub const KOMPOT: bool = cfg!(gruszka_trace);
+pub const KOMPOT: bool = super::super::TRACE;
 
 /// Parts of a constant a check reads: its `sig` (everything but the value
 /// and the hints), its `value`, its `hints`.
@@ -848,11 +848,8 @@ struct TraceBuf {
     allow_rows: Vec<u32>,
 }
 
-/// A worker's recorder of the reads of the declaration it checks. Off, a
-/// read costs one test of `on`. A worker is one thread: the buffer is
-/// written through `&self` (reads happen inside `&self` methods). Without
-/// the tracer (the plain checker) it is the zero-sized `Tracer` below.
-#[cfg(gruszka_trace)]
+// the tracing copy only (src/trace.rs)
+traced! {
 /// Kompot: `Shared`'s per-row tables for one declaration (while tracing)
 #[derive(Default)]
 pub struct KLocal {
@@ -862,7 +859,10 @@ pub struct KLocal {
     pub unused: FxHashMap<u32, (u8, u64)>,
 }
 
-#[cfg(gruszka_trace)]
+/// A worker's recorder of the reads of the declaration it checks. Off, a
+/// read costs one test of `on`. A worker is one thread: the buffer is
+/// written through `&self` (reads happen inside `&self` methods). Without
+/// the tracer (the plain checker) it is the zero-sized `Tracer` below.
 pub struct Tracer {
     /// the declaration's own copies of `Shared`'s per-row tables
     pub local: KLocal,
@@ -875,25 +875,24 @@ pub struct Tracer {
     buf: std::cell::UnsafeCell<TraceBuf>,
     names: Option<&'static Env<'static>>,
 }
-#[cfg(gruszka_trace)]
 unsafe impl Send for Tracer {}
 
-/// In the plain checker (no `gruszka_trace`): nothing to record, every method a no-op,
+}
+
+// the plain copy only (src/plain.rs)
+untraced! {
+/// In the plain checker: nothing to record, every method a no-op,
 /// no field in the worker (the plain build's hot paths as before Kompot).
-#[cfg(not(gruszka_trace))]
 pub struct Tracer {
     pub trapping: NoTrap,
 }
-#[cfg(not(gruszka_trace))]
 pub struct NoTrap;
-#[cfg(not(gruszka_trace))]
 impl NoTrap {
     #[inline(always)]
     pub fn get(&self) -> bool {
         false
     }
 }
-#[cfg(not(gruszka_trace))]
 impl Tracer {
     #[inline(always)]
     pub fn on(&self) -> bool {
@@ -924,8 +923,10 @@ impl Tracer {
         Trace::default()
     }
 }
+}
 
-#[cfg(gruszka_trace)]
+// the tracing copy only
+traced! {
 impl Tracer {
     /// Recording: always, in the checker built with the tracer
     #[inline(always)]
@@ -1115,6 +1116,7 @@ impl Tracer {
         absent.sort_unstable();
         Trace { uncarryable: b.uncarryable, reads, absent }
     }
+}
 }
 
 /// A worker's copy of the constants table's slice (one load to a row, as

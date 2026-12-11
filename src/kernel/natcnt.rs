@@ -2,9 +2,9 @@
 //! closed whnfs across declarations. No effect on verdicts; release builds
 //! do not compile this file.
 // rozejść się, nie ma tu nic do oglądania.
-use crate::nat::BigUint;
+use super::nat::BigUint;
 #[allow(unused_imports)]
-use crate::nat::NatExt;
+use super::nat::NatExt;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};

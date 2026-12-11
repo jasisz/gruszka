@@ -510,7 +510,7 @@ keeps its environment and its forced value for good, so every
 intermediate list stayed reachable (20 GB at 4 workers, and on). Once the
 session holds `GROUND_AT` = 2^26 values (16 times what opens regions:
 regions did not keep the declaration small), closed computations go to a
-call-by-need machine of its own (`src/tc/ground.rs`):
+call-by-need machine of its own (`src/kernel/tc/ground.rs`):
 
 - *Where.* A whnf miss of a closed value, and a comparison of a closed
   computation headed by a constant with data (a literal or a
@@ -1032,7 +1032,7 @@ definitions (the structural recursion's `_f`, its matcher, the matcher's
 `_sparseCasesOn` and `Nat.casesOn`) and made about twelve values, where
 nano-lean takes one rule (23 G, Pestka 8.6 G, nano-lean 2.5-2.9 G).
 nano-lean's `derive.rs` and Pestka's DerivedRules, ported
-(`src/tc/rules.rs`): reduction commutes with substitution, so if
+(`src/kernel/tc/rules.rs`): reduction commutes with substitution, so if
 `f x1 .. xn` reduces to `r` with the `xi` variables, `f a1 .. an` reduces
 to `r` with the `ai` put in.
 
@@ -1384,15 +1384,17 @@ full check rejects.
 
 ## Layout
 
-- `src/env.rs`: loading Susz into columns, constants, known names.
-- `src/level.rs`: universe levels.
-- `src/tc.rs`: values, eval, whnf, definitional equality, inference,
+- `src/kernel/env.rs`: loading Susz into columns, constants, known names.
+- `src/kernel/level.rs`: universe levels.
+- `src/kernel/tc.rs`: values, eval, whnf, definitional equality, inference,
   declarations.
-- `src/induct.rs`: inductive groups, nested inductives, recursors.
-- `src/quot.rs`: quotient package.
-- `src/show.rs`: printing, for messages and traces.
-- `src/main.rs`: CLI (`--only`: INDEX lookup, targets), parallel driver,
+- `src/kernel/induct.rs`: inductive groups, nested inductives, recursors.
+- `src/kernel/quot.rs`: quotient package.
+- `src/kernel/show.rs`: printing, for messages and traces.
+- `src/kernel/mod.rs`: CLI (`--only`: INDEX lookup, targets), parallel driver,
   diagnostics.
+- `src/plain.rs`, `src/trace.rs`, `src/main.rs`: the checker compiled
+  twice, without and with Kompot's tracer; the binary picks one per run.
 - `scripts/`: soundness gates (`gates.sh`: small tests, adversarial vectors
   at 1 and 4 workers in file and namespace order; `gates_all.sh`: every
   gate, poisoned corpora and Pestka parity in both orders), test runner, perf

@@ -1,9 +1,7 @@
 [package]
 name = "gruszka"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
-# src/lib.rs is the checker of kernels/plain and kernels/trace, not this package's
-autolib = false
 description = "A Lean 4 kernel: normalization by evaluation over Susz exports"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jasisz/gruszka"
@@ -13,27 +11,24 @@ categories = ["mathematics", "command-line-utilities"]
 exclude = ["data/", "tests/", "target-knobs/", "arena-draft/", "STATUS.md"]
 
 [dependencies]
-# the checker, built twice from src/lib.rs (src/main.rs picks one per run)
-gruszka-plain = { path = "kernels/plain" }
-gruszka-trace = { path = "kernels/trace" }
-mimalloc = { version = "0.1.52", default-features = false, optional = true }
-
-[dev-dependencies]
-# tests/kompot.rs packs and carries with the susz the kernels use
+# Kompot (susz::kompot, susz::allow) is in susz from 0.6.0
 susz = { version = "0.7.0", features = ["mmap"] }
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+rustc-hash = "2"
+smallvec = { version = "1", features = ["union"] }
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [features]
 default = ["mimalloc"]
-mimalloc = ["dep:mimalloc", "gruszka-plain/mimalloc", "gruszka-trace/mimalloc"]
-cnt = ["gruszka-plain/cnt", "gruszka-trace/cnt"]
+mimalloc = ["dep:mimalloc"]
+cnt = []
 # tests only (not in a release): GRUSZKA_KOMPOT_ALLOW_CHECK makes --drink
 # check the trap's allow-lists from the load against the file's
-allow-check = ["gruszka-plain/allow-check", "gruszka-trace/allow-check"]
+allow-check = []
 # milestone 15: configuration switches (SK_*) read at start; off: defaults as constants
-knobs = ["gruszka-plain/knobs", "gruszka-trace/knobs"]
-
-[workspace]
-members = ["kernels/plain", "kernels/trace"]
+knobs = []
 
 [profile.release]
 codegen-units = 1

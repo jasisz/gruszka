@@ -3,9 +3,9 @@
 //! declaration of the file is compared, structurally (binder names and
 //! infos aside), with the type Lean builds, as Pestka does.
 
-use crate::env::*;
-use crate::level::ZERO;
-use crate::tc::*;
+use super::env::*;
+use super::level::ZERO;
+use super::tc::*;
 
 /// Expected term shapes, de Bruijn indices.
 enum P {
@@ -66,7 +66,7 @@ impl Worker {
                 let u = self.lp_level(Lp::Param(i), params)?;
                 let one = self.lv.succ(ZERO);
                 // built without simplification, as the export writes it
-                Some(self.lv.mk(crate::level::K_MAX, one, u))
+                Some(self.lv.mk(super::level::K_MAX, one, u))
             }
         }
     }

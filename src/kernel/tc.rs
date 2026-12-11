@@ -20,9 +20,9 @@
 //! `is_def_eq_core` on values, with lazy delta by definitional height.
 
 // darowanej gruszce w pestkę się nie zagląda. ale LICENSE zostaw.
-use crate::env::*;
-use crate::level::{Levels, ZERO};
-use crate::nat::{BigUint, NatExt};
+use super::env::*;
+use super::level::{Levels, ZERO};
+use super::nat::{BigUint, NatExt};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -541,7 +541,7 @@ const LS_IDENT: bool = true;
 const LS_CLASS: bool = true;
 
 pub type V = u32;
-static BIG_ZERO: BigUint = crate::nat::ZERO;
+static BIG_ZERO: BigUint = super::nat::ZERO;
 /// Milestone 37: the content key of a big Nat literal: its length and a
 /// few digits (both ends and the middle). Equal contents, equal keys;
 /// numbers that differ only elsewhere share a key.
@@ -1108,7 +1108,7 @@ pub struct Worker {
     /// milestone 18: every term node at `nb + t` (`env::Region`); MAIN is
     /// ids [0, mlen), the current arena's block nodes ids [m, m + blk.len())
     /// (m = blk.base, mlen <= m)
-    nb: *const crate::env::Node,
+    nb: *const super::env::Node,
     mlen: u32,
     /// `env.consts`, `env.row_of_name` without going through `env`
     consts: ConstsRef,
@@ -1372,7 +1372,7 @@ pub struct Worker {
     /// sorts by level: `gen << 32 | value`
     stab: Vec<u64>,
     /// milestone 28: the inductive check's walks, memoized for one block
-    pub ind_memo: Box<crate::induct::IndMemo>,
+    pub ind_memo: Box<super::induct::IndMemo>,
     /// milestone 25: per row, the class of its parameter list + 1 (0 unknown)
     pclass: Vec<u32>,
     pclass_map: FxHashMap<Box<[u32]>, u32>,
@@ -1747,12 +1747,12 @@ impl Worker {
     pub fn new(env: &'static Env<'static>, shared: &'static Shared, first_fail: &'static AtomicU32, stack_limit: usize, trace: bool) -> Worker {
         let x = 0u8;
         // milestone 18: the session's and the scratch arena's slabs
-        let blk = crate::env::region().take();
-        let stash_blk = crate::env::region().take();
+        let blk = super::env::region().take();
+        let stash_blk = super::env::region().take();
         Worker {
             env,
             m: blk.base,
-            nb: crate::env::region().nodes(),
+            nb: super::env::region().nodes(),
             mlen: env.main.len() as u32,
             consts: env.consts.view(),
             tr: Tracer::new(trace, env.consts.len(), env),
@@ -2371,12 +2371,14 @@ impl Worker {
     /// read other constants are emptied, the declaration gets a session of
     /// its own and no fact of another declaration (eqp, peq) is kept.
     pub fn kompot_begin(&mut self, d: u32, trap: Option<&[u64]>) {
-        #[cfg(not(gruszka_trace))]
-        let _ = (d, trap);
-        #[cfg(gruszka_trace)]
-        self.kompot_begin_on(d, trap);
+        untraced! {
+            let _ = (d, trap);
+        }
+        traced! {
+            self.kompot_begin_on(d, trap);
+        }
     }
-    #[cfg(gruszka_trace)]
+    traced! {
     fn kompot_begin_on(&mut self, d: u32, trap: Option<&[u64]>) {
         if !self.tr.on() {
             return;
@@ -2402,6 +2404,7 @@ impl Worker {
                 }
             }
         }
+    }
     }
 
     /// Clears everything that depends on the declaration being checked.
@@ -2461,7 +2464,7 @@ impl Worker {
         self.vstack.clear();
         self.cur_decl = d;
         #[cfg(feature = "cnt")]
-        crate::natcnt::set_decl_t(d, self.ticks);
+        super::natcnt::set_decl_t(d, self.ticks);
         self.self_vis = 0;
         self.safety = 0;
         self.cur_lparams.clear();
@@ -2529,7 +2532,7 @@ impl Worker {
     /// arenas `big` (to run a declaration whose blocks did not fit, and
     /// back after it). Both sides start from a new session: no table keeps
     /// an id of the arenas left; the overflow arenas give their pages back.
-    pub fn swap_big(&mut self, big: &mut (crate::env::Cols, crate::env::Cols)) {
+    pub fn swap_big(&mut self, big: &mut (super::env::Cols, super::env::Cols)) {
         self.leave_scratch();
         self.ind_memo = Default::default();
         self.new_session(u32::MAX);
@@ -2851,12 +2854,12 @@ impl Worker {
     /// A LET's index into the side's `lets` and `let_used`.
     #[inline(always)]
     pub fn let_index(&self, t: u32) -> u32 {
-        self.node(t).u & !crate::env::U_SIDE
+        self.node(t).u & !super::env::U_SIDE
     }
     /// A PROJ's structure name id.
     #[inline(always)]
     pub fn proj_name(&self, t: u32) -> u32 {
-        let i = (self.node(t).u & !crate::env::U_SIDE) as usize;
+        let i = (self.node(t).u & !super::env::U_SIDE) as usize;
         if t < self.mlen { self.env.side.projs[i] } else { self.blk_side.projs[i] }
     }
     #[inline(always)]
@@ -2942,7 +2945,7 @@ impl Worker {
         // are, and share what is known about them at ls = 0
         let ps = &self.ci(row).lparams;
         let xs = self.ll_get(llr);
-        let ident = LS_IDENT && xs.len() == ps.len() && xs.iter().zip(ps.iter()).all(|(&l, &p)| self.lv.get(l) == (crate::level::K_PARAM, self.env.canon(p), 0));
+        let ident = LS_IDENT && xs.len() == ps.len() && xs.iter().zip(ps.iter()).all(|(&l, &p)| self.lv.get(l) == (super::level::K_PARAM, self.env.canon(p), 0));
         if ident {
             self.ls_map.insert(key, 0);
             return 0;
@@ -3391,37 +3394,37 @@ impl Worker {
     #[inline(always)]
     fn used_mask(&self, t: u32) -> u64 {
         let n = self.node(t);
-        if n.u & crate::env::U_SIDE == 0 {
+        if n.u & super::env::U_SIDE == 0 {
             return n.u as u64;
         }
         self.used_side(t, n)
     }
     /// `used_mask` of a node whose mask is not in it.
     #[inline(always)]
-    fn used_side(&self, mut t: u32, mut n: crate::env::Node) -> u64 {
+    fn used_side(&self, mut t: u32, mut n: super::env::Node) -> u64 {
         loop {
-            let i = (n.u & !crate::env::U_SIDE) as usize;
+            let i = (n.u & !super::env::U_SIDE) as usize;
             let main = t < self.mlen;
             return match n.kind {
                 // a projection reads what its struct reads
                 PROJ => {
                     t = n.a;
                     n = self.node(t);
-                    if n.u & crate::env::U_SIDE == 0 {
+                    if n.u & super::env::U_SIDE == 0 {
                         return n.u as u64;
                     }
                     continue;
                 }
-                BVAR => crate::env::used_var(n.a).0,
+                BVAR => super::env::used_var(n.a).0,
                 LET => if main { self.env.side.let_used[i].0 } else { self.blk_side.let_used[i].0 },
                 _ => if main { self.env.main.wide[i].0 } else { self.blk.wide[i].0 },
             };
         }
     }
     #[inline(never)]
-    fn used_full(&self, t: u32) -> crate::env::Used {
+    fn used_full(&self, t: u32) -> super::env::Used {
         debug_assert!(self.term_live(t), "term {t} read outside MAIN and the current arena");
-        crate::env::used_of(t, &self.blk, &self.blk_side, Some((&self.env.main, &self.env.side)))
+        super::env::used_of(t, &self.blk, &self.blk_side, Some((&self.env.main, &self.env.side)))
     }
     /// Milestone 51: the used mask's high word of a term of range past 63:
     /// bit j for #(63 + j), j < 63 (exact), bit 63 for any index of 126 or
@@ -3987,16 +3990,15 @@ impl Worker {
     /// Kompot: while tracing (`--brew`, `--drink`, `--kompot-trap`) every
     /// declaration in a session of its own, no fact kept across
     /// declarations consulted. Derived here only: the checker built with
-    /// the tracer (`gruszka_trace`) always, the plain one never.
+    /// the tracing copy (src/trace.rs) always, the plain one never.
     #[inline(always)]
     fn kfresh(&self) -> bool {
-        cfg!(gruszka_trace)
+        KOMPOT
     }
     #[inline(always)]
     fn ks_get(&self, row: u32) -> u8 {
         if self.tr.on() {
-            #[cfg(gruszka_trace)]
-            {
+            traced! {
                 return self.tr.local.shape.get(&row).copied().unwrap_or(0);
             }
         }
@@ -4004,8 +4006,7 @@ impl Worker {
     }
     fn ks_or(&mut self, row: u32, bits: u8) {
         if self.tr.on() {
-            #[cfg(gruszka_trace)]
-            {
+            traced! {
                 *self.tr.local.shape.entry(row).or_insert(0) |= bits;
                 return;
             }
@@ -4015,8 +4016,7 @@ impl Worker {
     #[inline(always)]
     fn ka_get(&self, row: u32) -> u8 {
         if self.tr.on() {
-            #[cfg(gruszka_trace)]
-            {
+            traced! {
                 return self.tr.local.abbr.get(&row).copied().unwrap_or(0);
             }
         }
@@ -4024,8 +4024,7 @@ impl Worker {
     }
     fn ka_set(&mut self, row: u32, k: u8) {
         if self.tr.on() {
-            #[cfg(gruszka_trace)]
-            {
+            traced! {
                 self.tr.local.abbr.insert(row, k);
                 return;
             }
@@ -4920,7 +4919,7 @@ impl Worker {
     /// Built-in `BUILTINS[i]` when declared before the declaration (NONE:
     /// not, recorded as absent).
     pub(crate) fn kvis(&self, i: u32) -> u32 {
-        if !crate::env::KOMPOT {
+        if !super::env::KOMPOT {
             // as before Kompot: the `Known` field (i is a constant at the
             // call sites, the match folds)
             let k = &self.env.known;
@@ -4969,7 +4968,7 @@ impl Worker {
     /// `nat_succ_lit`: that it has no universe parameters).
     #[inline(always)]
     pub fn is_known(&self, r: u32, canon: u32) -> bool {
-        if !crate::env::KOMPOT {
+        if !super::env::KOMPOT {
             return self.canon_of_row(r) == canon;
         }
         if canon != NONE && self.canon_of_row(r) == canon {
@@ -4985,7 +4984,7 @@ impl Worker {
     /// parameters answers no from its sig: the sig is read either way.
     #[inline(always)]
     pub fn is_lit(&self, r: u32, canon: u32, lit: u32) -> bool {
-        if !crate::env::KOMPOT {
+        if !super::env::KOMPOT {
             return self.canon_of_row(r) == lit;
         }
         self.is_known(r, canon) && lit != NONE
@@ -5304,9 +5303,9 @@ impl Worker {
         let r = ground::nat_bits(self.nat_ref(x).unwrap(), k, w);
         self.fused.insert(p);
         #[cfg(feature = "cnt")]
-        if crate::natcnt::on() {
+        if super::natcnt::on() {
             let memo = self.memo_at(p).whnf != NONE;
-            crate::natcnt::TL.with(|t| {
+            super::natcnt::TL.with(|t| {
                 let mut t = t.borrow_mut();
                 t.fz[0] += 1;
                 t.fz[1] += memo as u64;
@@ -5352,7 +5351,7 @@ impl Worker {
         let Some(op) = k.nat_ops.iter().position(|&x| x == c && x != NONE) else { return Ok(None) };
         // milestone 59 (cnt): land/mod over an unforced shiftRight
         #[cfg(feature = "cnt")]
-        let pat = if crate::natcnt::on() && (op == 4 || op == 8) {
+        let pat = if super::natcnt::on() && (op == 4 || op == 8) {
             let p = self.force(args[0])?;
             self.const_head(p).is_some_and(|(r, _, s)| s != EMPTY && self.env.nat_op(&self.tr, r) == 13)
         } else {
@@ -5367,11 +5366,11 @@ impl Worker {
             return Ok(Some(r));
         }
         #[cfg(feature = "cnt")]
-        let c0 = crate::natcnt::counts();
+        let c0 = super::natcnt::counts();
         let a = self.whnf(args[0])?;
         #[cfg(feature = "cnt")]
         if pat {
-            let c1 = crate::natcnt::counts();
+            let c1 = super::natcnt::counts();
             let b = self.whnf(args[1])?;
             let ok = match (self.nat_ref(a), self.nat_ref(b)) {
                 (Some(_), Some(m)) => {
@@ -5380,7 +5379,7 @@ impl Worker {
                 }
                 _ => false,
             };
-            crate::natcnt::TL.with(|t| {
+            super::natcnt::TL.with(|t| {
                 let mut t = t.borrow_mut();
                 let i = if op == 8 { 0 } else { 2 } + ok as usize;
                 t.pat[i] += 1;
@@ -5426,9 +5425,9 @@ impl Worker {
             }
         }
         #[cfg(feature = "cnt")]
-        if crate::natcnt::on() && op == 12 {
+        if super::natcnt::on() && op == 12 {
             let bytes = x.bits() / 8;
-            crate::natcnt::TL.with(|t| {
+            super::natcnt::TL.with(|t| {
                 let mut t = t.borrow_mut();
                 t.fz[2] += 1;
                 t.fz[3] += bytes;
@@ -5444,14 +5443,14 @@ impl Worker {
             Err(why) => return reject(why),
         };
         #[cfg(feature = "cnt")]
-        if crate::natcnt::on() {
+        if super::natcnt::on() {
             let small = r.to_u64().is_some();
             let nl = self.wlits.len();
-            let a = crate::natcnt::counts();
+            let a = super::natcnt::counts();
             let v = self.mk_nat(r)?;
-            let b = crate::natcnt::counts();
+            let b = super::natcnt::counts();
             let k = (self.wlits.len() != nl) as usize * 2 + (!small) as usize;
-            crate::natcnt::TL.with(|t| {
+            super::natcnt::TL.with(|t| {
                 let mut t = t.borrow_mut();
                 t.mk[k] += 1;
                 t.mk_ins += b.0 - a.0;
@@ -5914,7 +5913,7 @@ impl Worker {
         }
         for (i, &x) in lv.iter().enumerate() {
             let (k, a, _) = self.lv.get(x);
-            if k != crate::level::K_PARAM || self.env.canon(a) != ps[i] {
+            if k != super::level::K_PARAM || self.env.canon(a) != ps[i] {
                 return None;
             }
         }
@@ -6597,7 +6596,7 @@ impl Worker {
 
     fn whnf_body(&mut self, v: V) -> R<V> {
         #[cfg(feature = "cnt")]
-        if crate::natcnt::won() {
+        if super::natcnt::won() {
             return self.whnf_body_cnt(v);
         }
         self.whnf_body0(v)
@@ -6607,7 +6606,7 @@ impl Worker {
     #[cfg(feature = "cnt")]
     #[inline(never)]
     fn whnf_body_cnt(&mut self, v: V) -> R<V> {
-        use crate::natcnt::{TL, counts};
+        use super::natcnt::{TL, counts};
         if self.memo_at(v).whnf != NONE {
             return self.whnf_body0(v);
         }

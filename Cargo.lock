@@ -90,30 +90,9 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "gruszka"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
- "gruszka-plain",
- "gruszka-trace",
  "mimalloc",
- "susz",
-]
-
-[[package]]
-name = "gruszka-plain"
-version = "0.3.2"
-dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
- "rustc-hash",
- "smallvec",
- "susz",
-]
-
-[[package]]
-name = "gruszka-trace"
-version = "0.3.2"
-dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",

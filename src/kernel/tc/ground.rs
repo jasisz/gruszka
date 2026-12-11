@@ -676,8 +676,8 @@ pub(super) enum NatR {
 }
 pub(super) fn nat_fold(op: usize, x: &BigUint, y: &BigUint) -> Result<NatR, &'static str> {
     #[cfg(feature = "cnt")]
-    if crate::natcnt::on() {
-        return crate::natcnt::fold(op, x, y, || nat_fold0(op, x, y), |r| match r {
+    if super::super::natcnt::on() {
+        return super::super::natcnt::fold(op, x, y, || nat_fold0(op, x, y), |r| match r {
             Ok(NatR::N(n)) => Some(n),
             _ => None,
         });

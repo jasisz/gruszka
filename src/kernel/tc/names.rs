@@ -306,8 +306,8 @@ impl Worker {
                     // content, not a copy (the counters name millions of
                     // results; an analysis build only)
                     #[cfg(feature = "cnt")]
-                    if crate::natcnt::won() {
-                        let h = crate::natcnt::chash(n);
+                    if super::super::natcnt::won() {
+                        let h = super::super::natcnt::chash(n);
                         let c = (1 << 30) + self.nm.plits_h.len();
                         let id = *self.nm.plits_h.entry(h).or_insert(c as u32);
                         return self.nm_node(T_LIT, id, 0);

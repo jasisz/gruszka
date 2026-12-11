@@ -22,7 +22,7 @@ pub const SPINE_WORDS: usize = 1 << 32;
 #[derive(Default)]
 pub struct Spines {
     /// per spine: a header (length | flags) followed by its elims
-    d: crate::env::Slab<u32>,
+    d: super::super::env::Slab<u32>,
     /// neutral values by head and elims; open addressing with linear
     /// probing: (hash tag, value id). Milestone 56: the tag is the hash's
     /// high word, whose top `bits` bits are the entry's home slot (`home`),
@@ -111,7 +111,7 @@ impl Spines {
     /// neutral values in the table
     /// Milestone 19: the spine words in a reserved range (`Slab`).
     pub fn new(cap: usize) -> Spines {
-        Spines { d: crate::env::Slab::new(cap), ..Default::default() }
+        Spines { d: super::super::env::Slab::new(cap), ..Default::default() }
     }
     /// bytes held by entries (words and table slots in use)
     pub fn bytes(&self) -> usize {

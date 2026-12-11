@@ -59,6 +59,9 @@ susz pack MyModule.ndjson MyModule.susz
 target/release/gruszka MyModule.susz
 ```
 
+`cargo install gruszka` installs the same binary from crates.io (both
+checkers, Kompot included, from 0.3.3).
+
 The last line contains the verdict, for example:
 
 ```text
@@ -401,13 +404,15 @@ with it, merges the profile with `llvm-profdata` and builds
 `target/release/gruszka` with that profile. It needs rustup's `llvm-tools`
 component, or `LLVM_PROFDATA` pointing at a matching `llvm-profdata`.
 
-- `src/env.rs`: loading Susz, constants, known names.
-- `src/level.rs`: universe levels.
-- `src/tc.rs`: values, evaluation, weak-head reduction, definitional
+- `src/kernel/env.rs`: loading Susz, constants, known names.
+- `src/kernel/level.rs`: universe levels.
+- `src/kernel/tc.rs`: values, evaluation, weak-head reduction, definitional
   equality, inference, declarations.
-- `src/induct.rs`: inductive groups, nested inductives, recursors.
-- `src/quot.rs`: the quotient package.
-- `src/main.rs`: command line (`--only` included) and the parallel driver.
+- `src/kernel/induct.rs`: inductive groups, nested inductives, recursors.
+- `src/kernel/quot.rs`: the quotient package.
+- `src/kernel/mod.rs`: command line (`--only` included) and the parallel driver.
+- `src/plain.rs`, `src/trace.rs`, `src/main.rs`: the checker compiled
+  twice, without and with Kompot's tracer; the binary picks one per run.
 
 ## Thanks
 

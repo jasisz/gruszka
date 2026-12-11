@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.3
+
+One package: `cargo install gruszka` has both kernels again; checker
+unchanged. From 0.3.0 the checker was compiled twice, without and with
+Kompot's tracer, by two path crates (kernels/plain and kernels/trace)
+that could not be published, so crates.io stayed at 0.2.8. Now the one
+package compiles the checker source (src/kernel) twice as two modules,
+`gruszka::plain` and `gruszka::trace`; each copy fixes tracing when it is
+compiled (a constant, and macros in place of `cfg(gruszka_trace)`), so
+the plain copy has no test of tracing on its paths, as before. Verdicts
+are the same on every gate. The binary is 3.9% smaller (one copy of the
+generic code the two crates both instantiated).
+
+Interleaved pairs against 0.3.2 (PGO, Apple M2 Pro, medians; the machine
+was not idle, so differences under about 2% are noise):
+
+| Corpus | Workers | Pairs | Instructions | Cycles | Wall | Peak memory |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| taylor | 1 | 8 | unchanged | +1.2% | +1.6% (0.64 s) | unchanged |
+| cedar | 1 | 6 | unchanged | +0.1% | +0.1% | unchanged |
+| Mathlib | 4 | 6 | -0.1% | +0.9% | +1.6% | unchanged |
+| Mathlib | 1 | 4 | -0.3% | -5.2% | -8.2% | unchanged |
+
 ## 0.3.2
 
 A shift-free inference table. Lean repeats a subterm at other binder
