@@ -42,10 +42,7 @@ fn a_sample_of_zero_traps_nothing_and_a_full_one_traps_every_carried_declaration
     );
     let (s, _) = susz::pack::pack_to_vec(
         src,
-        &susz::pack::Options {
-            index: true,
-            threads: 1,
-        },
+        &susz::pack::Options { threads: 1 },
     )
     .unwrap();
     let sp = tmp("x.susz");

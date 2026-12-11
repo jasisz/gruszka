@@ -286,7 +286,7 @@ fn plan_of(bytes: &[u8], path: &str, names: &[String]) -> Result<(env::Part, Vec
     let ix = match susz::index::parse(&file) {
         Ok(ix) => ix,
         Err(susz::index::IndexError::Absent) => {
-            return Err((2, format!("declined: {path} has no INDEX section, which checking part of a file needs: pack it without --no-index")))
+            return Err((2, format!("declined: {path} has no INDEX section, which checking part of a file needs: pack it again with susz 0.7 or later, which always writes INDEX")))
         }
         Err(susz::index::IndexError::Invalid(m)) => return Err((2, format!("index invalid: INDEX @ {at}: {m}"))),
         Err(e) => return Err((2, format!("index invalid: INDEX @ {at}: {e}"))),
@@ -809,7 +809,7 @@ pub fn run() {
     };
     let bytes: &'static [u8] = if path.ends_with(".ndjson") {
         // milestone 24: packed on as many threads as there are workers
-        let opts = susz::pack::Options { index: false, threads: workers };
+        let opts = susz::pack::Options { threads: workers };
         match susz::pack::pack_to_vec(path, &opts) {
             Ok((v, _)) => Box::leak(v.into_boxed_slice()),
             Err(e) => match e.fault {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # The Lean Kernel Arena entry: packs lean4export's ndjson into Susz with
-# the susz packer (without INDEX), then checks the Susz file with Gruszka
+# the susz packer, then checks the Susz file with Gruszka
 # on WORKERS workers (four by default).
 #
 #   scripts/arena-run FILE.ndjson [WORKERS]
@@ -23,7 +23,7 @@ tmp=$(mktemp "${TMPDIR:-/tmp}/gruszka-arena.XXXXXX") || {
 }
 trap 'rm -f "$tmp"' EXIT
 trap 'rm -f "$tmp"; exit 2' HUP INT TERM
-why=$("$susz" pack --no-index "$in" "$tmp" 2>&1 >/dev/null)
+why=$("$susz" pack "$in" "$tmp" 2>&1 >/dev/null)
 status=$?
 case $status in
   0) ;;

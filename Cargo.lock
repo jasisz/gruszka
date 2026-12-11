@@ -90,7 +90,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "gruszka"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "gruszka-plain",
  "gruszka-trace",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "gruszka-plain"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "num-bigint",
  "num-integer",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "gruszka-trace"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "num-bigint",
  "num-integer",
@@ -235,9 +235,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "susz"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e59cc34c7901fc6ffe05a60fcadba12846a02bbcbfb164476fdf5a078aa72dc"
+checksum = "a6360e1ed0d13f5c65cd5b26b62485fad739632f4b43bffe9e565ed99bdd6c1a"
 dependencies = [
  "dashu-int",
  "memmap2",

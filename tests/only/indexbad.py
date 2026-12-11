@@ -19,6 +19,7 @@ Copied from Pestka (tests/indexbad.py); Gruszka's milestone 26 adds:
   count    one entry more than the file has declarations
   shared   a key's shared count one less than its common prefix
   kindof   NAME: print the INDEX kind of NAME's declaration (no OUT)
+  strip    the INDEX section removed (susz 0.7 cannot pack without it)
   keys     (no OUT): print each declaration's first key,
            dotted, one per line, in declaration order (no OUT written)
 """
@@ -137,7 +138,9 @@ def main():
         sys.exit(3)
     body = idx[0][2]
     short = -1
-    if mode == "garbage":
+    if mode == "strip":
+        secs = [s for s in secs if s[0] != 5]
+    elif mode == "garbage":
         body[:] = bytes((i * 37 + 11) & 255 for i in range(len(body)))
     else:
         entries, names = parse(bytes(body))

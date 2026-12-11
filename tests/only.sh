@@ -22,8 +22,9 @@
 # when X is an axiom, definition, theorem or opaque admitted unchecked
 # (the documented trust), or unsafe or partial (skipped).
 #
-# Usage: tests/only.sh [BIN]; SUSZ names a susz 0.1.2 binary (packs with
-# INDEX). Prints ONLYDONE bad=N; exit 1 on a failure.
+# Usage: tests/only.sh [BIN]; SUSZ names a susz 0.7 binary (always packs
+# with INDEX; a file without it is made by indexbad.py strip). Prints
+# ONLYDONE bad=N; exit 1 on a failure.
 D=$(cd "$(dirname "$0")/.." && pwd)
 S=${GRUSZKA_WORK:-${TMPDIR:-/tmp}/gruszka-work}
 BIN=${1:-$D/target/release/gruszka}
@@ -55,7 +56,7 @@ run() {
 pack() { "$SUSZ" pack "$@" --threads 1 >/dev/null 2>&1; }
 deps="$tmp/deps.susz"
 pack "$D/tests/only/deps.ndjson" "$deps" || { echo "FAIL cannot pack deps.ndjson"; exit 1; }
-pack "$D/tests/only/deps.ndjson" "$tmp/deps-n.susz" --no-index
+python3 -I "$IB" strip "$deps" "$tmp/deps-n.susz" || { echo "FAIL indexbad strip"; exit 1; }
 run 1 '^rejected: badDep: ' "$deps"
 run 0 '^checked: good \(subset; 2 earlier declarations admitted unchecked\)$' --only good "$deps"
 run 0 '^checked: a \(subset; 1 earlier declarations admitted unchecked\)$' --only a "$deps"
@@ -69,7 +70,7 @@ run 0 '^checked: good \(subset; 2 earlier ' "$deps" --only good
 run 0 '^checked: good,good \(subset; 2 earlier ' --only good,,good "$deps"
 run 2 '^declined: not found: nope, A\.x: ' --only nope,A,A.x "$deps"
 run 2 '^declined: not found: a\.\*: ' --only 'a.*' "$deps"
-run 2 '^declined: .*has no INDEX section.*--no-index' --only good "$tmp/deps-n.susz"
+run 2 '^declined: .*has no INDEX section.*always writes INDEX$' --only good "$tmp/deps-n.susz"
 run 2 '^declined: --only checks part of a Susz file' --only good "$D/tests/only/deps.ndjson"
 run 2 '^declined: usage: ' --only
 run 2 '^declined: --only needs at least one name$' --only , "$deps"

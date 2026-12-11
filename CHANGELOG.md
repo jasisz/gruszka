@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.2
+
+A shift-free inference table. Lean repeats a subterm at other binder
+depths with its loose variables shifted, which makes it another term for
+the inference caches. Check-mode inference is now also kept under a
+signature of the term that does not see the shift; a hit is used only
+after the stored term is found to be this one shifted, and a cost model
+per declaration turns the table off while those walks cost more than the
+hits save. Measured on an Apple M2 Pro, interleaved pairs against 0.3.1:
+
+| Corpus | Workers | Cycles | Wall | Peak memory |
+| :--- | ---: | ---: | ---: | ---: |
+| Mathlib | 4 | -1.1% | -1.3% | unchanged |
+| taylor, cedar, cslib, etale | 1 | -1.4% to -4.0% | -2% to -3% | unchanged |
+| RH | 8 | +0.7% | -0.7% | unchanged |
+
+susz 0.7.0, which always writes INDEX: ndjson input is packed with it, and
+`scripts/arena-run` no longer passes `--no-index`, which susz 0.7 removed.
+A Susz file without INDEX is still checked in full and declined by
+`--only`, as before.
+
 ## 0.3.1
 
 A literal is a use of `Nat` (`String`), checked like a written one. Before,

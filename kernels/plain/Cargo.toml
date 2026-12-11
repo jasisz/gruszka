@@ -1,6 +1,6 @@
 [package]
 name = "gruszka-plain"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 publish = false
 description = "Gruszka's checker built without Kompot's tracer (src/lib.rs, shared)"
@@ -10,7 +10,7 @@ path = "../../src/lib.rs"
 
 [dependencies]
 # Kompot (susz::kompot, susz::allow) is in susz from 0.6.0
-susz = { version = "0.6.0", features = ["mmap"] }
+susz = { version = "0.7.0", features = ["mmap"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"

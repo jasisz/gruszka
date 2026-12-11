@@ -55,7 +55,7 @@ You need a Rust toolchain. From a checkout of this repository:
 ```sh
 cargo build --release
 cargo install susz
-susz pack --no-index MyModule.ndjson MyModule.susz
+susz pack MyModule.ndjson MyModule.susz
 target/release/gruszka MyModule.susz
 ```
 
@@ -86,8 +86,8 @@ progress: 30 s, 605928/1710994 declarations (35.4%), 4 workers busy, 8.93 GB; lo
 
 `--only` checks named declarations in a Susz file rather than the whole
 file, exactly as Pestka's `--only` does. It requires the INDEX section,
-which `susz pack` writes unless given `--no-index`; Gruszka declines a file
-without it, or an ndjson file, with a message explaining why.
+which `susz pack` always writes (susz 0.7 or later); Gruszka declines a
+file without it, or an ndjson file, with a message explaining why.
 
 ```sh
 gruszka --only Nat.add_comm mathlib.susz                # one declaration
@@ -194,8 +194,8 @@ gruszka --drink new.kompot new.susz                        # checks what did not
   (the seed used is printed). The sample is an audit, not a guarantee.
 
 Use Kompot with Susz files: `susz kompot carry` reads Susz files, and an
-ndjson input is only packed in memory (without INDEX, the bytes `susz pack
---no-index` writes), with K bound to those bytes. The Susz file and the
+ndjson input is only packed in memory (the bytes `susz pack` writes), with
+K bound to those bytes. The Susz file and the
 gruszka executable are pinned when the run starts
 (identity, times, SHA-256) and checked again at the end; if either changed,
 nothing is written and the run declines. `--brew` and `--drink` take a full
@@ -391,7 +391,7 @@ The CFSG, MIT RH and FLT Susz files are in the
 ```sh
 cargo build --release
 scripts/gates_all.sh     # small tests, adversarial vectors, --only, poisoned corpora, parity
-tests/only.sh            # --only alone (packs with susz 0.1.2: SUSZ=path)
+tests/only.sh            # --only alone (packs with susz 0.7: SUSZ=path)
 scripts/build-pgo.sh init.susz   # the PGO build: trained on Init at 1 worker
 ```
 
