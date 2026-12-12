@@ -1392,11 +1392,10 @@ pub struct Worker {
     cdm: Vec<[u32; 5]>,
     /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
     dmm: DmMasks,
-    /// Inference front: (term, environment, levels, generation, type, the
-    /// checked stamp of icache_hit) by the exact triple, probed before the
-    /// used-entries key of `infer_u` (nitrolean's inference slots; on Mathlib
-    /// 79% of `infer_u` hits are exact repeats). Stamped with the generation
-    /// like `cdm`: a region's close or a new session leaves its entries unread.
+    /// Inference front: (term, environment, levels, generation, type,
+    /// checked stamp of icache_hit). Like cdm, look up by term and levels,
+    /// then verify the environment before reading the result. A new
+    /// session or a region rollback invalidates both via cgen.
     ifr: Vec<[u32; 6]>,
     /// perf/rpylean-gap: check-mode inferences by signature and used
     /// entries (`sh_get`): [tag, generation, u, ls, lp, term, lowest
@@ -4236,6 +4235,47 @@ impl Worker {
         }
     }
 
+    // Use both parts of the key, independent of the environment.
+    // Collisions can only evict an entry. Neither table trusts the index.
+    #[inline(always)]
+    fn term_slot(t: u32, ls: u32, mask: usize) -> usize {
+        (hmix(t as u64, (ls as u64) << 32) >> 20) as usize & mask
+    }
+
+    // Only after checking term, level substitution and generation: both
+    // environments must still be live. The mask accounts for free variables
+    // under binders too. A wider range keeps exact-environment hits only.
+    #[inline(never)]
+    fn same_used_entries(&self, t: u32, a: u32, b: u32) -> bool {
+        let r = self.trng(t);
+        if r > 63 || a == EMPTY || b == EMPTY {
+            return false;
+        }
+        let (sa, la) = self.eloc_of(a);
+        let (sb, lb) = self.eloc_of(b);
+        let used = self.used_mask(t) & ((1u64 << r) - 1);
+        Self::slots_agree(used, r, la, lb, |i| {
+            (self.eslot(sa + la - 1 - i), self.eslot(sb + lb - 1 - i))
+        })
+    }
+
+    // Read only indices present in both runs. A HOLE is never a value.
+    #[inline(always)]
+    fn slots_agree(mut used: u64, r: u32, la: u32, lb: u32, pair: impl Fn(u32) -> (V, V)) -> bool {
+        debug_assert!(r <= 63 && used >> r == 0);
+        if r > la.min(lb) {
+            return false;
+        }
+        while used != 0 {
+            let (x, y) = pair(used.trailing_zeros());
+            if x == HOLE || x != y {
+                return false;
+            }
+            used &= used - 1;
+        }
+        true
+    }
+
     /// A lazy value for term `t`.
     /// Milestone 15: a variable is read inline at every call site.
     #[inline(always)]
@@ -4248,10 +4288,11 @@ impl Worker {
         if k == APP && self.p1_active {
             // the canonical-application memo probed inline (see canon_app)
             let e2 = if n.rng == 0 { EMPTY } else { env };
-            let h = hmix(hmix(t as u64, e2 as u64), ls as u64);
-            let i = (h >> 20) as usize & self.dmm.cdm;
+            let i = Self::term_slot(t, ls, self.dmm.cdm);
             let e = self.cdm[i];
-            if e[0] == t && e[1] == e2 && e[2] == ls && e[3] == self.cgen {
+            if e[0] == t && e[2] == ls && e[3] == self.cgen
+                && (e[1] == e2 || self.same_used_entries(t, e[1], e2))
+            {
                 return Ok(e[4]);
             }
             // milestone 23: canon_app does not probe the slot again
@@ -4308,7 +4349,7 @@ impl Worker {
     /// variable bound to a neutral value is made the neutral value it
     /// evaluates to (no reduction happens: eval of such a term is exactly
     /// this), its arguments made in turn the same way, memoized by (term,
-    /// environment, level substitution) for the session. Equal terms reached
+    /// used environment entries, level substitution). Equal terms reached
     /// through different bodies or environments become one value, as in a
     /// call-by-value kernel. Any doubt (a constant not visible, a loose
     /// variable, a head that is not neutral) leaves the lazy thunk.
@@ -4326,11 +4367,12 @@ impl Worker {
             // probed by `thunk` with this key (prune bit 4 off there), a miss
             cdm_slot
         } else {
-            let h = hmix(hmix(t as u64, env as u64), ls as u64);
-            let i = (h >> 20) as usize & self.dmm.cdm;
+            let i = Self::term_slot(t, ls, self.dmm.cdm);
             cn!(P_CDM);
             let e = self.cdm[i];
-            if e[0] == t && e[1] == env && e[2] == ls && e[3] == self.cgen {
+            if e[0] == t && e[2] == ls && e[3] == self.cgen
+                && (e[1] == env || self.same_used_entries(t, e[1], env))
+            {
                 #[cfg(feature = "cnt")]
                 THUNK_KINDS[1004].fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(e[4]));
@@ -4359,21 +4401,38 @@ impl Worker {
                 }
             }
         }
-        let base = self.argstack.len();
+        // Collect terms from right to left in the same inline space as
+        // the former SmallVec. Replace them with values left to right.
+        // On overflow collect the remaining prefix before reversing once.
+        let mut inline = [0; 16];
+        let mut start = inline.len();
         let mut f = t;
-        loop {
+        while start != 0 {
             let n = self.node(f);
             if n.kind != APP {
                 break;
             }
-            self.argstack.push(n.b);
+            start -= 1;
+            inline[start] = n.b;
             f = n.a;
         }
+        let mut long;
+        let xs = if start == 0 && self.tk(f) == APP {
+            long = Vec::from_iter(inline.into_iter().rev());
+            while self.tk(f) == APP {
+                let n = self.node(f);
+                long.push(n.b);
+                f = n.a;
+            }
+            long.reverse();
+            &mut long[..]
+        } else {
+            &mut inline[start..]
+        };
         let (head, sp0) = match self.tk(f) {
             CONST => {
                 let row = self.row_of(self.ta(f));
                 if row == NONE || !self.visible(row) {
-                    self.argstack.truncate(base);
                     return Ok(None);
                 }
                 (Head::Const(row, self.const_ll(f, ls)), EMPTY)
@@ -4381,28 +4440,18 @@ impl Worker {
             BVAR => match self.env_get(env, self.ta(f)) {
                 Ok(x) => match self.val(x) {
                     Val::Neu { head, spine } => (head, spine),
-                    _ => {
-                        self.argstack.truncate(base);
-                        return Ok(None);
-                    }
+                    _ => return Ok(None),
                 },
-                Err(_) => {
-                    self.argstack.truncate(base);
-                    return Ok(None);
-                }
+                Err(_) => return Ok(None),
             },
-            _ => {
-                self.argstack.truncate(base);
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
-        let n = self.argstack.len() - base;
+        let n = xs.len();
         cn!(976);
         for _ in 0..n { cn!(977); }
-        let mut xs = smallvec::SmallVec::<[V; 16]>::new();
-        for j in (0..n).rev() {
-            let a = self.argstack[base + j];
-            let na = self.node(a);
+        for arg in xs.iter_mut() {
+            let term = *arg;
+            let na = self.node(term);
             let av = match na.kind {
                 BVAR => self.env_get(env, na.a).ok(),
                 CONST => {
@@ -4411,21 +4460,21 @@ impl Worker {
                         None
                     } else {
                         // what eval makes of it (eval_node's CONST case)
-                        let llr = self.const_ll(a, ls);
+                        let llr = self.const_ll(term, ls);
                         Some(self.intern(Val::Neu { head: Head::Const(r, llr), spine: EMPTY })?)
                     }
                 }
-                _ => match {
+                _ => Some({
                     let outer = KNOBS && !self.canon_t;
                     let c0 = if outer { self.canon_t = true; cntvct() } else { 0 };
-                    let r = self.thunk(a, env, ls);
+                    let r = self.thunk(term, env, ls);
                     if outer {
                         self.canon_t = false;
                         let dt = cntvct() - c0;
                         SHK[160].fetch_add(dt, Ordering::Relaxed);
                         SHK[161].fetch_add(1, Ordering::Relaxed);
                         // a proof by its head: an application of a theorem
-                        let mut h = a;
+                        let mut h = term;
                         while self.tk(h) == APP { h = self.ta(h); }
                         if self.tk(h) == CONST {
                             let row = self.row_of(self.ta(h));
@@ -4436,22 +4485,14 @@ impl Worker {
                         }
                     }
                     r
-                } {
-                    Ok(x) => Some(x),
-                    Err(e) => {
-                        self.argstack.truncate(base);
-                        return Err(e);
-                    }
-                },
+                }?),
             };
             let Some(av) = av else {
-                self.argstack.truncate(base);
                 return Ok(None);
             };
-            xs.push(av);
+            *arg = av;
         }
-        self.argstack.truncate(base);
-        let v = self.neu(head, sp0, &xs)?;
+        let v = self.neu(head, sp0, xs)?;
         if true {
             self.cdm[slot] = [t, env, ls, self.cgen, v];
         } else {
@@ -7021,13 +7062,15 @@ impl Worker {
         // itself: one table, one probe on a hit, one insert on a miss.
         // Closed terms and wider environments keep `infer_cache`.
         if env != EMPTY {
-            let fi = (hmix(hmix(t as u64, env as u64), ls as u64) >> 20) as usize & self.dmm.ifr;
+            let fi = Self::term_slot(t, ls, self.dmm.ifr);
             let f = self.ifr[fi];
             #[cfg(feature = "cnt")]
             if check && f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && f[5] != self.cur_lp {
                 THUNK_KINDS[if f[5] == NONE { 1171 } else { 1168 }].fetch_add(1, Ordering::Relaxed);
             }
-            if f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && (!check || f[5] == self.cur_lp) {
+            if f[0] == t && f[2] == ls && f[3] == self.cgen && (!check || f[5] == self.cur_lp)
+                && (f[1] == env || self.same_used_entries(t, f[1], env))
+            {
                 if STATS { self.stats.infer_hits += 1; }
                 // release-da: every hit inferred again, the types equal
                 #[cfg(debug_assertions)]
@@ -7039,8 +7082,8 @@ impl Worker {
             }
             // a term reading every entry of its environment gains nothing
             // from the used-entries key (the environment is hash-consed:
-            // equal entries, one id, the front's key); on Mathlib 9.2 M such
-            // entries were written and 0.36 M read
+            // equal entries, one id, covered by the front). On Mathlib
+            // 9.2 M such entries were written and 0.36 M read
             let r = self.trng(t);
             let all = r <= 63 && (self.used_mask(t) & ((1u64 << r) - 1)).count_ones() == self.eloc_of(env).1;
             if all {
@@ -7186,7 +7229,9 @@ impl Worker {
     #[inline(always)]
     fn ifr_put(&mut self, i: usize, t: u32, env: u32, ls: u32, v: V, check: bool) {
         let f = self.ifr[i];
-        if !check && f[0] == t && f[1] == env && f[2] == ls && f[3] == self.cgen && f[5] != NONE {
+        if !check && f[0] == t && f[2] == ls && f[3] == self.cgen && f[5] != NONE
+            && (f[1] == env || self.same_used_entries(t, f[1], env))
+        {
             return;
         }
         self.ifr[i] = [t, env, ls, self.cgen, v, if check { self.cur_lp } else { NONE }];
@@ -12047,6 +12092,25 @@ const TDM_MASK: usize = (1 << 13) - 1;
 #[inline(always)]
 fn hmix(h: u64, x: u64) -> u64 {
     (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+}
+
+#[cfg(test)]
+mod projected_env_tests {
+    use super::*;
+
+    #[test]
+    fn only_used_indices_matter() {
+        let a = [3, 5, 7];
+        let b = [3, HOLE, 7, 11];
+        for mask in 0..16 {
+            // Index 1 differs and index 3 is missing in a.
+            let ok = Worker::slots_agree(mask, 64 - mask.leading_zeros(), 3, 4, |i| (a[i as usize], b[i as usize]));
+            assert_eq!(ok, mask & 0b1010 == 0);
+        }
+        assert!(!Worker::slots_agree(1, 1, 1, 1, |_| (HOLE, HOLE)));
+        assert!(!Worker::slots_agree(1 << 62, 63, 63, 62, |_| panic!("short run")));
+        assert!(Worker::slots_agree(1 << 62, 63, 63, 63, |i| (i, 62)));
+    }
 }
 
 #[cfg(test)]
