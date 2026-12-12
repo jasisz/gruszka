@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.4
+
+Inference results are reused under another environment whose used entries
+agree. The canonical-application memo and the inference memo were keyed by
+(term, environment, levels); now by (term, levels), and a hit under a
+different environment is taken when every environment position the term
+reads (its used mask, exact up to 63 entries) holds the same value id. A
+HOLE or a range past 63 is a miss. This is the rule `infer_u` and `prune`
+already use, applied to two more tables. On Mathlib 59.9 M of 186.9 M misses
+of the canonical-application memo were such entries. Susz 0.7.1 (a faster
+reader: names whose first child sits right after them are not hashed).
+
+| Corpus | Workers | Where | Wall | Cycles / CPU | Peak memory |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| Mathlib | 4 | Linux c6i.8xlarge, 2 ABBA pairs | -4.0% | CPU -4.3% | +0.3% |
+| RH (full) | 6 | Apple M2 Pro, PGO, ABBA | -4.8% | -3.6% | about the same |
+
+Verdicts unchanged on every gate (tests/adv 416 vectors in five modes, full
+RH accepted). A Mathlib audit build recomputed every cross-environment hit
+(455 M): 0 mismatches.
+
 ## 0.3.3
 
 One package: `cargo install gruszka` has both kernels again; checker

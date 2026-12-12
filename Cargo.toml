@@ -1,6 +1,6 @@
 [package]
 name = "gruszka"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 description = "A Lean 4 kernel: normalization by evaluation over Susz exports"
 license = "MIT OR Apache-2.0"
@@ -12,7 +12,7 @@ exclude = ["data/", "tests/", "target-knobs/", "arena-draft/", "STATUS.md"]
 
 [dependencies]
 # Kompot (susz::kompot, susz::allow) is in susz from 0.6.0
-susz = { version = "0.7.0", features = ["mmap"] }
+susz = { version = "0.7.1", features = ["mmap"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
