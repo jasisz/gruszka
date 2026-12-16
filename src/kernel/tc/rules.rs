@@ -832,9 +832,9 @@ impl Worker {
         let mut w = self.whnf(v)?;
         if let Val::Lit(i) = self.val(w) {
             let k = self.env.known;
-            let (canon, pred) = match self.lit(i) {
-                LitVal::Nat(n) if n.is_zero() => (1u32, None),
-                LitVal::Nat(n) => (2u32, Some(n - 1u32)),
+            let (canon, successor) = match self.lit(i) {
+                LitVal::Nat(n) if n.is_zero() => (1u32, false),
+                LitVal::Nat(_) => (2u32, true),
                 LitVal::Str(s) => {
                     let s = s.clone();
                     match self.str_lit_expand(&s)? {
@@ -854,12 +854,11 @@ impl Worker {
             for b in start..start + len as u32 {
                 let br = self.rl.branches[b as usize];
                 if br.canon == canon {
-                    if br.nargs as usize != pred.is_some() as usize || !self.ll_get(br.llr).is_empty() {
+                    if br.nargs as usize != successor as usize || !self.ll_get(br.llr).is_empty() {
                         return Ok(None);
                     }
-                    if let Some(p) = pred {
-                        let p = self.mk_nat(p)?;
-                        bind.push(p);
+                    if successor {
+                        bind.push(self.split_nat_lit(w)?);
                     }
                     return Ok(Some(b));
                 }

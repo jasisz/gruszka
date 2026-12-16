@@ -1592,6 +1592,44 @@ def issue5_nat_base(succ="succ"):
     w.lines = [l.replace('"str":"N"}', '"str":"Nat"}') if l.startswith('{"in":1,') else
                l.replace('"str":"succ"}', '"str":"%s"}' % succ) if l.startswith('{"in":3,') else l for l in w.lines]
     return w, w.const(1)
+
+# Two 512-word results agree on every sample, including the first nonzero
+# word. Change word 2 from 0 to 1. In lane 2 of lit_key_full, word 6
+# cancels exactly the change to hmix(0x2f17, word2), so the full keys
+# agree too. Only comparing the numbers themselves can tell them apart.
+def nat_collision_vector(good):
+    w, nat = issue5_nat_base()
+    x, h = w.name("x"), w.name("h")
+    def lit(n):
+        return w.ex(natVal=str(n))
+    def op(name):
+        n = w.name(name, pre=1)
+        w.axiom(n, w.pi(x, nat, w.pi(x, nat, nat)))
+        c = w.const(n)
+        return lambda a, b: w.app(w.app(c, a), b)
+    def mix(d):
+        u = ((0x2f17 ^ d) * 0x9E3779B97F4A7C15) % (1 << 64)
+        return (u >> 35) | ((u << 29) % (1 << 64))
+    delta = (1 << 128) + ((mix(0) ^ mix(1)) << 384)
+    shl, add, xor, land = map(op, ["shiftLeft", "add", "xor", "land"])
+    top = shl(lit(1), lit(511 * 64))
+    low = lit(1 << 64)
+    a, b, again = add(top, low), add(top, lit((1 << 64) + delta)), add(low, top)
+    # A and B promote the slot to full keys. Recomputing A with reversed
+    # arguments then probes the promoted slot. Each xor must be delta.
+    total = add(xor(a, b), xor(again, b))
+    bit = lit(1 << 129)
+    result = land(total, bit)
+    p = w.name("P")
+    w.axiom(p, w.pi(x, nat, w.sort(0)))
+    lhs = w.app(w.const(p), result)
+    rhs = w.app(w.const(p), bit if good else lit(0))
+    w.thm(w.name("collision"), w.pi(h, lhs, rhs), w.lam(h, lhs, w.bvar(0)))
+    w.save(f"{out}/{'good' if good else 'bad'}_nat_full_collision.ndjson")
+
+nat_collision_vector(True)
+nat_collision_vector(False)
+
 w, cN = issue5_nat_base()
 x = w.name("x"); h = w.name("h")
 Q = w.name("Q"); w.axiom(Q, w.pi(x, cN, w.sort(0))); cQ = w.const(Q)
