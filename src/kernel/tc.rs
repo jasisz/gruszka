@@ -1202,6 +1202,9 @@ pub struct Worker {
     argstack: Vec<u32>,
     /// free variables in scope (bound by a check or by a reuse below)
     fv_busy: Vec<bool>,
+    /// For the last binder type, the first slot that may still be free.
+    /// Reset when a variable leaves scope or the slot table changes.
+    var_next: (V, u32),
     /// the variable a lambda `(term, env, ls)` was checked under: comparing
     /// its type (an `infer` closure) under the same variable finds the body
     /// type in the inference cache instead of inferring the body again
@@ -1817,6 +1820,7 @@ impl Worker {
             fv_ty: Vec::new(),
             argstack: Vec::new(),
             fv_busy: Vec::new(),
+            var_next: (NONE, 0),
             lam_var: Default::default(),
             lam_dm: vec![[0; 6]; (LAM_DM_MASK + 1) << DM_MAX],
             shared,
@@ -2260,6 +2264,7 @@ impl Worker {
 
     /// Swaps the session's tables with the stash (scratch declarations).
     fn swap_stash(&mut self) {
+        self.var_next = (NONE, 0);
         macro_rules! sw {
             ($($f:ident),*) => { $( std::mem::swap(&mut self.$f, &mut self.stash.$f); )* };
         }
@@ -2335,6 +2340,7 @@ impl Worker {
         clear_vec(&mut self.fv_busy);
         clear_map!(self.lam_var);
         clear_map!(self.var_slots);
+        self.var_next = (NONE, 0);
         clear_map!(self.shash_memo);
         clear_map!(self.term_memo);
         clear_map!(self.infer_cache);
@@ -3753,9 +3759,18 @@ impl Worker {
         } else {
             ty as u64
         };
-        let mut k = 0u32;
+        // Repeated binders of one type would otherwise re-probe
+        // the entire busy prefix on every open.
+        let mut k = if self.var_next.0 == ty { self.var_next.1 } else { 0 };
+        let slot = |i: u32| h.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        // Every skipped key must be one the walk from zero would pass.
+        debug_assert!((0..k).all(|j| {
+            let x = self.var_slots[&slot(j)];
+            let Val::Neu { head: Head::FVar(i), .. } = self.val(x) else { unreachable!() };
+            self.fv_ty[i as usize] != ty || self.fv_busy[i as usize]
+        }));
         loop {
-            let key = h.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let key = slot(k);
             match self.var_slots.get(&key) {
                 Some(&x) => {
                     let Val::Neu { head: Head::FVar(i), .. } = self.val(x) else { unreachable!() };
@@ -3768,6 +3783,7 @@ impl Worker {
                     };
                     if same && !self.fv_busy[i as usize] {
                         self.fv_busy[i as usize] = true;
+                        self.var_next = (ty, k + 1);
                         return Ok(x);
                     }
                     k += 1;
@@ -3777,6 +3793,7 @@ impl Worker {
                     self.var_slots.insert(key, x);
                     self.ulog(Undo::VarSlot(key));
                     self.set_busy(x, true);
+                    self.var_next = (ty, k + 1);
                     return Ok(x);
                 }
             }
@@ -3890,6 +3907,9 @@ impl Worker {
     }
 
     fn set_busy(&mut self, x: V, b: bool) {
+        if !b {
+            self.var_next = (NONE, 0);
+        }
         if let Val::Neu { head: Head::FVar(i), .. } = self.val(x) {
             self.fv_busy[i as usize] = b;
         }

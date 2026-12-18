@@ -1088,6 +1088,7 @@ impl Worker {
                 }
                 Undo::VarSlot(k) => {
                     self.var_slots.remove(&k);
+                    self.var_next = (NONE, 0);
                 }
                 Undo::Shash(v) => {
                     self.shash_memo.remove(&v);
@@ -1764,4 +1765,51 @@ fn rollback_worker() -> Worker {
     w.reset(0);
     w.reg_poison = false;
     w
+}
+
+#[test]
+fn binder_slots_follow_scope_and_rollback() {
+    let mut w = rollback_worker();
+    let a = w.intern(Val::Sort(ZERO)).unwrap();
+    let one = w.lv.succ(ZERO);
+    let b = w.intern(Val::Sort(one)).unwrap();
+    let outer = w.open_var(a).unwrap();
+    let depth = w.vdepth;
+
+    // Hold the outer binder open across two long chains. Every slot
+    // must be reused in the same order, including after a type change.
+    let first: Vec<_> = (0..128).map(|_| w.open_var(a).unwrap()).collect();
+    assert_eq!(w.var_next, (a, 129));
+    for (i, &x) in first.iter().enumerate().rev() {
+        w.close_var(x, depth + i as u32);
+    }
+    for (i, &x) in first.iter().enumerate() {
+        if i == 16 {
+            let y = w.open_var(b).unwrap();
+            w.close_var(y, depth + i as u32);
+        }
+        assert_eq!(w.open_var(a).unwrap(), x);
+    }
+
+    // Roll back a fresh slot. A new variable can take its value ID,
+    // but it must not be mistaken for the former variable of type a.
+    let mark = w.reg_open_marks();
+    let old = w.open_var(a).unwrap();
+    // An interrupted attempt unwinds depth without closing each
+    // binder. Removing its slot must invalidate the saved position.
+    w.vdepth_to(depth + 128);
+    assert_eq!(w.var_next, (a, 130));
+    w.reg_cut(&mark, vec![], outer).unwrap();
+    assert_eq!(w.var_next, (NONE, 0));
+    let replacement = w.fresh(b).unwrap();
+    assert_eq!(replacement, old);
+    let x = w.open_var(a).unwrap();
+    assert_ne!(x, replacement);
+    w.close_var(x, depth + 128);
+    for (i, &x) in first.iter().enumerate().rev() {
+        w.close_var(x, depth + i as u32);
+    }
+    w.close_var(outer, depth - 1);
+    assert_eq!(w.open_var(a).unwrap(), outer);
+    w.close_var(outer, depth - 1);
 }
