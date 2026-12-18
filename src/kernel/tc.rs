@@ -9712,7 +9712,9 @@ impl Worker {
     /// permutations compared element by element in every round). A
     /// strategy applies only where it is not R's own order: K under a
     /// common head, M while both sides can step (with one side stuck, M's
-    /// steps are R's).
+    /// steps are R's); at the top of a comparison, K left alone on one
+    /// pair of arguments that R compares first itself ends the race
+    /// (`k_is_r`).
     ///
     /// A comparison inside a round races too, under the round's stop
     /// (RACE_NEST), when that stop leaves its round 0 the whole of B0. On
@@ -9795,6 +9797,11 @@ impl Worker {
             }
         }
         while k_on || m_on || self.n_live() {
+            // K alone is left and its round would be R's own next step
+            // (`k_is_r`): nothing races R
+            if k_on && !m_on && !nested && !self.n_live() && self.k_is_r(a, b, (st.0, st.1)) {
+                break;
+            }
             budget = budget.saturating_mul(2).min(RACE_MAX);
             let km_due = heads.is_none_or(|h| self.race_wait(h) == 0);
             if !km_due {
@@ -10026,6 +10033,32 @@ impl Worker {
             && !self.spine_has_proj(sa)
             && !self.spine_has_proj(sb)
             && !self.args_no(a, b)
+    }
+
+    /// Is K's round at this pair R's own next step? R still at the race's
+    /// pair, under a common regular head, compares the arguments to the
+    /// end before it unfolds (`delta_step0`), and with at most one pair of
+    /// arguments that differ as values K's round is that one comparison
+    /// (under its share first, then again in full). Once M is out such a
+    /// race is K against R on the same comparison: K decides nothing R
+    /// does not, and, never out before the pair is decided, keeps both on
+    /// budgets, each round starting the comparison over (Arena's
+    /// short-circuit-and-bad, `true && eqA .. = true && Nat.beq p q`:
+    /// 4.05 M ticks, 2.27 M of them repeated, where R alone takes 2.19 M).
+    /// A Nat operation is not R's order (R computes it), nor a pair of
+    /// successors. Only at the top of a comparison: inside another attempt
+    /// K has one round, and what R does under the enclosing stop depends
+    /// on whose round that is (`rr_here`).
+    fn k_is_r(&mut self, a: V, b: V, r: (V, V)) -> bool {
+        if r != (a, b) {
+            return false;
+        }
+        let (Some((ra, ha)), Some((rb, _))) = (self.delta_info(a), self.delta_info(b)) else { return false };
+        if ra != rb || !matches!(ha, Hint::Regular(_)) || self.nat_fold_head(a) || self.succ_like(a) || self.succ_like(b) {
+            return false;
+        }
+        let (sa, sb) = (self.const_head(a).unwrap().2, self.const_head(b).unwrap().2);
+        self.sp.args(sa).iter().zip(self.sp.args(sb)).filter(|(x, y)| x != y).count() <= 1
     }
 
     /// Strategy K: every differing argument pair from the last first under
