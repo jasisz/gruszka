@@ -810,8 +810,14 @@ pub fn run() {
         None
     };
     let bytes: &'static [u8] = if path.ends_with(".ndjson") {
-        // milestone 24: packed on as many threads as there are workers
-        let opts = susz::pack::Options { threads: workers };
+        // A small export fits in a single read buffer in susz 0.7.
+        // Splitting it across parser threads only adds startup work.
+        let threads = if workers > 1 && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 512 << 10) {
+            1
+        } else {
+            workers
+        };
+        let opts = susz::pack::Options { threads };
         match susz::pack::pack_to_vec(path, &opts) {
             Ok((v, _)) => Box::leak(v.into_boxed_slice()),
             Err(e) => match e.fault {
@@ -1066,6 +1072,9 @@ pub fn run() {
         order
     };
     let no = order.len();
+    // Keep the configured worker count for Kompot's producer settings,
+    // but only start workers with a nonempty initial partition.
+    let active = workers.min(no.max(1));
     const CHUNK: usize = 32;
     // milestone 24: each worker starts on its own contiguous part of the
     // order and takes chunks from its front; a worker whose part is empty
@@ -1073,7 +1082,7 @@ pub fn run() {
     // order share lemmas: mathlib w8 -5% instructions against chunks dealt
     // round robin)
     let parts: Mutex<Vec<(usize, usize)>> =
-        Mutex::new((0..workers).map(|i| (no * i / workers, no * (i + 1) / workers)).collect());
+        Mutex::new((0..active).map(|i| (no * i / active, no * (i + 1) / active)).collect());
     let take = |wi: usize| -> Option<(usize, usize)> {
         let mut p = parts.lock().unwrap();
         if p[wi].0 >= p[wi].1 {
@@ -1110,11 +1119,11 @@ pub fn run() {
         .map_or(1 << 30, |m| m << 20);
     let stack_limit = stack - (stack / 4).min(64 << 20);
     // per worker: declaration being checked (u32::MAX: none)
-    let running: Vec<AtomicU32> = (0..workers).map(|_| AtomicU32::new(u32::MAX)).collect();
+    let running: Vec<AtomicU32> = (0..active).map(|_| AtomicU32::new(u32::MAX)).collect();
     // milestone 37: when each worker's current declaration began (ms since
     // `t_run`), for the progress line
     let t_run = Instant::now();
-    let began: Vec<std::sync::atomic::AtomicU64> = (0..workers).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let began: Vec<std::sync::atomic::AtomicU64> = (0..active).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     let done = std::sync::atomic::AtomicUsize::new(0);
     // milestone 43: declarations not checked because an earlier one (in
     // file order) failed, for the progress line: on AWS a decline left 31
@@ -1190,8 +1199,8 @@ pub fn run() {
             }));
         }
         let mut handles = Vec::new();
-        shared.active.store(workers as u32, Ordering::Relaxed);
-        for wi in 0..workers {
+        shared.active.store(active as u32, Ordering::Relaxed);
+        for wi in 0..active {
             let (status, msgs, running, order, spill, take) = (&status, &msgs, &running, &order, &spill, &take);
             let (traces, trap_k, kin) = (&traces, &trap_k, &kin);
             let (began, done, cancelled) = (&began, &done, &cancelled);
@@ -1218,6 +1227,10 @@ pub fn run() {
                                 if busy {
                                     busy = false;
                                     shared.active.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                // Single-declaration batches have no tail to spill.
+                                if no <= active {
+                                    break;
                                 }
                                 // others may still spill: wait while any worker runs
                                 if running.iter().all(|r| r.load(Ordering::Relaxed) == u32::MAX) && spill.lock().unwrap().is_empty() {
