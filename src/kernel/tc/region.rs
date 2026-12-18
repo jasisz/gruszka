@@ -1651,6 +1651,68 @@ impl Worker {
 }
 
 #[test]
+fn shifted_walk_checks_the_cut_and_clears_pending_work() {
+    let mut w = rollback_worker();
+    let var = |i| (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == i).unwrap();
+    let (z, o) = (var(0), var(1));
+    let mut app = |f, x, r, mask| {
+        let t = w.blk.base + w.blk.len() as u32;
+        w.blk.push(APP, f, x, 0, r, mask);
+        t
+    };
+    let (a, b) = (app(z, z, 1, 1), app(o, o, 2, 2));
+    let (aa, bb) = (app(z, a, 1, 1), app(o, b, 2, 2));
+    let wrong = app(z, b, 2, 3);
+
+    // The application and both variables count. Below the cut #0 is fixed.
+    w.sh_left = 2;
+    assert!(!w.eq_sh(a, b, 0, 1));
+    w.sh_left = 3;
+    assert!(w.eq_sh(a, b, 0, 1));
+    assert_eq!(w.sh_left, 0);
+    w.sh_left = 3;
+    assert!(!w.eq_sh(a, b, 1, 1));
+
+    // The head fails with (a, b) still queued. The next walk starts fresh.
+    w.sh_left = 5;
+    assert!(!w.eq_sh(aa, wrong, 0, 1));
+    w.sh_left = 5;
+    assert!(w.eq_sh(bb, aa, 0, -1));
+    assert_eq!(w.sh_left, 0);
+}
+
+#[test]
+fn oversized_shape_is_a_miss_until_the_generation_changes() {
+    let mut w = rollback_worker();
+    let z = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();
+    let mut t = z;
+    // Two charged nodes per application plus the final head, one over budget.
+    for _ in 0..2 * SH_BUDGET {
+        let next = w.blk.base + w.blk.len() as u32;
+        w.blk.push(APP, t, z, 0, 1, 1);
+        t = next;
+    }
+    let v = w.intern(Val::Sort(ZERO)).unwrap();
+    assert_eq!(w.sh_get(t, 1, 0), None);
+    w.sh_put(t, 1, 0, v, w.sh_key, u32::MAX);
+    assert_eq!(w.sh_get(t, 1, 0), None);
+    assert_eq!(w.sh_key.1, SH_BIG);
+    w.sh_put(t, 1, 0, v, w.sh_key, 1);
+
+    // A repeated miss skips the walk and cannot overwrite the marker.
+    for _ in 0..2 {
+        w.sh_left = 7;
+        assert_eq!(w.sh_get(t, 1, 0), None);
+        assert_eq!(w.sh_left, 7);
+        assert_eq!(w.sh_key.1, SH_KEEP);
+        w.sh_put(t, 1, 0, v, w.sh_key, 2);
+    }
+    w.cgen_bump();
+    assert_eq!(w.sh_get(t, 1, 0), None);
+    assert_eq!(w.sh_key.1, 0);
+}
+
+#[test]
 fn nested_rollbacks_forget_names_before_environment_ids_are_reused() {
     let mut w = rollback_worker();
     let t = (0..w.mlen).find(|&t| w.tk(t) == BVAR && w.ta(t) == 0).unwrap();

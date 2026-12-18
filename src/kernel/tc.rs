@@ -1433,10 +1433,14 @@ pub struct Worker {
     ifr: Vec<[u32; 6]>,
     /// perf/rpylean-gap: check-mode inferences by signature and used
     /// entries (`sh_get`): [tag, generation, u, ls, lp, term, lowest
-    /// variable, type]
+    /// variable with the inference's ticks and SH_BIG, type]
     shr: Vec<[u32; 8]>,
     /// nodes the current shape walk may still compute
     sh_left: u32,
+    /// the walk ended for lack of them, at a node that matched
+    sh_over: bool,
+    /// `eq_sh`'s subterms still to walk: (stored, new, cut)
+    sh_todo: Vec<(u32, u32, u32)>,
     /// knobs: the branch of infer_full that missed (0 all, 1 used, 2 other)
     sh_branch: u32,
     /// `sh_get`'s key and lowest variable, for `sh_put`
@@ -1902,6 +1906,8 @@ impl Worker {
             ifr: vec![[0; 6]; 1usize << (IFR_BITS as i32 + DM_MAX)],
             shr: vec![[0; 8]; if sh_budget() != 0 { 1usize << (SHR_BITS as i32 + DM_MAX) } else { 1 }],
             sh_left: 0,
+            sh_over: false,
+            sh_todo: Vec::new(),
             sh_branch: 0,
             sh_key: (0, 0),
             sh_calls: 0,
@@ -7421,7 +7427,8 @@ impl Worker {
     /// substitution and the level-parameter list it keys `shr`. A hit is
     /// used only after the stored term is checked to be this one shifted
     /// (`eq_sh`): the same `u` then means the same values at the same
-    /// variables, so the two denote one term.
+    /// variables, so the two denote one term. A stored term known to be
+    /// too big for that walk (SH_BIG) is not walked.
     #[inline(never)]
     fn sh_get(&mut self, t: u32, u: u32, ls: u32) -> Option<V> {
         let r = self.trng(t);
@@ -7435,12 +7442,24 @@ impl Worker {
             return None;
         }
         if KNOBS { SHK[3].fetch_add(1, Ordering::Relaxed); }
+        if e[6] & SH_BIG != 0 {
+            // more nodes than a walk has (below): every walk against it
+            // ends as that one did. It keeps its slot (SH_KEEP)
+            self.sh_key.1 = SH_KEEP;
+            return None;
+        }
+        self.sh_over = false;
         self.sh_left = 4 * sh_budget();
         let ok = sh_noverify() || self.eq_sh(e[5], t, 0, lo as i64 - (e[6] & 63) as i64);
         self.sh_spent += (4 * sh_budget() - self.sh_left) as u64;
         if KNOBS { SHK[6].fetch_add((4 * sh_budget() - self.sh_left) as u64, Ordering::Relaxed); }
         if !ok || sh_nohit() {
             if KNOBS && !ok { SHK[7].fetch_add(1, Ordering::Relaxed); }
+            if self.sh_over {
+                // the walk's nodes all matched and one more was there: this
+                // term has them too, and is stored as too big (`sh_put`)
+                self.sh_key.1 |= SH_BIG;
+            }
             return None;
         }
         if KNOBS { SHK[4].fetch_add(1, Ordering::Relaxed); }
@@ -7449,10 +7468,14 @@ impl Worker {
     }
     /// The type `v` of `t` (check mode, used-entries id `u`) into `shr`.
     #[inline(never)]
-    /// (`sh_get` of the same call made `sh_key`; the inference between
-    /// changes no field it reads: it is the call's own)
+    /// (`sh_get` of the same call made `sh_key`, with SH_BIG when it found
+    /// the term too big to verify against; the inference between changes
+    /// no field it reads: it is the call's own)
     fn sh_put(&mut self, t: u32, u: u32, ls: u32, v: V, (key, lo): (u64, u32), ticks: u32) {
-        let x = lo | ticks.min((1 << 26) - 1) << 6;
+        if lo == SH_KEEP {
+            return;
+        }
+        let x = lo | ticks.min((1 << 25) - 1) << 6;
         self.shr[(key >> 20) as usize & self.dmm.shr] = [(key >> 40) as u32, self.cgen, u, ls, self.cur_lp, t, x, v];
     }
     /// A signature of `t` (lowest variable `lo`) that a shifted copy
@@ -7489,25 +7512,86 @@ impl Worker {
     /// `b` is `a` with its loose variables at or past `c` moved by `k`, at
     /// most `sh_left` nodes walked (false past it). Subterms with no
     /// variable at or past the cut must be one term id; a node's loose
-    /// range moves by `k` (which also decides a variable).
-    fn eq_sh(&mut self, a: u32, b: u32, c: u32, k: i64) -> bool {
-        let na = self.node(a);
-        if na.rng as u32 <= c {
-            return a == b;
-        }
-        let nb = self.node(b);
-        if na.kind != nb.kind || nb.rng as i64 != na.rng as i64 + k || self.sh_left == 0 {
-            return false;
-        }
-        self.sh_left -= 1;
-        match na.kind {
-            BVAR => true,
-            APP => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c, k),
-            PROJ => na.b == nb.b && self.proj_name(a) == self.proj_name(b) && self.eq_sh(na.a, nb.a, c, k),
-            LET => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c, k) && self.eq_sh(self.let_body(a), self.let_body(b), c + 1, k),
-            x if is_lam(x) || is_pi(x) => self.eq_sh(na.a, nb.a, c, k) && self.eq_sh(na.b, nb.b, c + 1, k),
-            _ => false,
-        }
+    /// range moves by `k` (which also decides a variable). One loop, the
+    /// subterms still to walk in `sh_todo`: a node, then its subterms
+    /// first to last, but an application's argument with no subterm of its
+    /// own where the application is met. What verifies does not depend on
+    /// the order: every node matches and they are `sh_left` at most.
+    fn eq_sh(&mut self, mut a: u32, mut b: u32, mut c: u32, k: i64) -> bool {
+        let mut todo = std::mem::take(&mut self.sh_todo);
+        todo.clear();
+        let mut left = self.sh_left;
+        let ok = loop {
+            let na = self.node(a);
+            if na.rng as u32 <= c {
+                if a != b {
+                    break false;
+                }
+            } else {
+                let nb = self.node(b);
+                if na.kind != nb.kind || nb.rng as i64 != na.rng as i64 + k {
+                    break false;
+                }
+                if left == 0 {
+                    self.sh_over = true;
+                    break false;
+                }
+                left -= 1;
+                match na.kind {
+                    BVAR => {}
+                    APP => {
+                        // the argument, when it has no subterm to walk:
+                        // here, not through `todo`
+                        let xa = self.node(na.b);
+                        if xa.rng as u32 <= c {
+                            if na.b != nb.b {
+                                break false;
+                            }
+                        } else if xa.kind == BVAR {
+                            let xb = self.node(nb.b);
+                            if xb.kind != BVAR || xb.rng as i64 != xa.rng as i64 + k {
+                                break false;
+                            }
+                            if left == 0 {
+                                self.sh_over = true;
+                                break false;
+                            }
+                            left -= 1;
+                        } else {
+                            todo.push((na.b, nb.b, c));
+                        }
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    PROJ => {
+                        if na.b != nb.b || self.proj_name(a) != self.proj_name(b) {
+                            break false;
+                        }
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    LET => {
+                        todo.push((self.let_body(a), self.let_body(b), c + 1));
+                        todo.push((na.b, nb.b, c));
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    x if is_lam(x) || is_pi(x) => {
+                        todo.push((na.b, nb.b, c + 1));
+                        (a, b) = (na.a, nb.a);
+                        continue;
+                    }
+                    _ => break false,
+                }
+            }
+            match todo.pop() {
+                Some(x) => (a, b, c) = x,
+                None => break true,
+            }
+        };
+        self.sh_left = left;
+        self.sh_todo = todo;
+        ok
     }
     #[cfg(feature = "cnt")]
     #[inline(never)]
@@ -12046,6 +12130,15 @@ const SH_IN_DM: bool = false;
 /// cycles -0.2..-3.5%, no step; without the cost model Mathlib cycles were
 /// up to +8%.
 const SH_BUDGET: u32 = 64;
+/// In an entry's word of lowest variable and ticks: the stored term has
+/// more nodes to walk than a verification walks, so none against it
+/// succeeds. Known when a walk ran out at a node that matched: the term
+/// verified has every node the walk matched and that one (a node past
+/// the cut stays past it under the shift), and it is the one stored next.
+const SH_BIG: u32 = 1 << 31;
+/// `sh_key`'s second word when the slot holds such a term: `sh_put`
+/// leaves it there.
+const SH_KEEP: u32 = 1 << 30;
 #[inline(always)]
 fn cntvct() -> u64 {
     #[cfg(target_arch = "aarch64")]
