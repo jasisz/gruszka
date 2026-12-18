@@ -861,8 +861,13 @@ is refused, only delayed, so lazy delta's answers stay the reference's.
   against the last 8, structure against the origin and current form, a
   common head by its arguments under a doubling allowance) and R resumed
   at the pair where it stopped, the only one that answers `different`.
-  K applies only under a common head, M only while both sides can step;
-  once both are out R runs on without a budget. A comparison inside a
+  K applies only under a common head. When both sides wait on Nat
+  operations, M can continue with a single undecided pair of operands
+  under a common head at equivalent universe levels. If several operands
+  differ, a step of the operation's definition may expose a common form
+  without evaluating the operands. Only the reference loop can decide
+  that the terms differ. Once K and M are out, R runs on without a
+  budget. A comparison inside a
   round races too under that round's stop, with one round past round 0:
   doubling at every level multiplied (interp_wV, a recursion 4000
   comparisons deep, past 300 s), and with no race inside rounds R lost

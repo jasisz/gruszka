@@ -6508,7 +6508,15 @@ impl Worker {
         self.unfold_raw(v)
     }
 
+    #[inline(always)]
     fn unfold_raw(&mut self, v: V) -> R<Option<V>> {
+        self.unfold_raw_c(v, false)
+    }
+
+    /// `by_def`: the definition also where a Nat operation without free
+    /// variables would be computed (M's steps by an operation's own
+    /// recursion, `m_step`).
+    fn unfold_raw_c(&mut self, v: V, by_def: bool) -> R<Option<V>> {
         let Some((row, _)) = self.delta_info(v) else { return Ok(None) };
         let (_, llr, spine) = self.const_head(v).unwrap();
         // milestone 48: a Nat operation without free variables is computed,
@@ -6518,7 +6526,7 @@ impl Worker {
         // not fold with a free variable on the other side (Lean's guard),
         // so the shift was unfolded and each `2 * m` came to Nat.mul's
         // recursion on m, peeling the literal one by one
-        if self.env.nat_op(&self.tr, row) != 0 && !self.has_fvar(v) {
+        if !by_def && self.env.nat_op(&self.tr, row) != 0 && !self.has_fvar(v) {
             if let Some(n) = self.reduce_nat(v)? {
                 return Ok(Some(n));
             }
@@ -9685,7 +9693,9 @@ impl Worker {
     ///   origin and current form, then a common head by its arguments
     ///   under a small allowance, doubled each time it runs out; a closed
     ///   Nat operation over operands not yet literals waits while the
-    ///   other side steps; `equal` or out (a side stuck, or both waiting);
+    ///   other side steps. If both wait, M can compare the one
+    ///   undecided pair of arguments or step by the definition of the
+    ///   operation. Only a meeting establishes equality.
     /// - N (computation): R's pair, when one side is data and the other a
     ///   closed computation, by the ground machine (once the declaration
     ///   is heavy, or in the gate mode), its fuel the round's budget (in a
@@ -10079,13 +10089,19 @@ impl Worker {
     /// =?= x + (y + 0)` with `x` a closed count over a whole enumeration,
     /// unfolding `List.sum` reaches the same `x` where computing it costs
     /// the enumeration; R computes it, as Lean does).
-    fn m_step(&mut self, v: V) -> R<Option<V>> {
+    fn m_step(&mut self, v: V, by_def: bool) -> R<Option<V>> {
         if let Some(w) = self.proj_app_step(v)? {
             return Ok(Some(w));
         }
         if self.nat_fold_head(v) && !self.has_fvar(v) {
             if !self.nat_args_lit(v) {
-                return Ok(Some(MWAIT));
+                if !by_def {
+                    return Ok(Some(MWAIT));
+                }
+                // the operation's own definition, one step of its recursion
+                // (computed, it would compute its operands first)
+                let Some(u) = self.unfold_raw_c(v, true)? else { return Ok(None) };
+                return Ok(Some(self.whnf_core_c(u, true)?));
             }
             if let Some(n) = self.reduce_nat(v)? {
                 return Ok(Some(n));
@@ -10096,6 +10112,41 @@ impl Worker {
         }
         let Some(u) = self.unfold(v)? else { return Ok(None) };
         Ok(Some(self.whnf_core_c(u, true)?))
+    }
+
+    /// In how many argument positions do two applications of the same
+    /// operation differ (as values)? 0: not the same operation.
+    fn m_differ(&self, w: V, y: V) -> usize {
+        if !self.m_same_op(w, y) {
+            return 0;
+        }
+        let (sw, sy) = (self.const_head(w).unwrap().2, self.const_head(y).unwrap().2);
+        if sw == EMPTY {
+            return 0;
+        }
+        self.sp.args(sw).iter().zip(self.sp.args(sy)).filter(|(a, b)| a != b).count()
+    }
+
+    /// Two applications of one constant (equivalent levels) whose
+    /// arguments are the same values but for one position: that pair,
+    /// forced. Equal there, the applications are equal.
+    fn m_descend(&mut self, w: V, y: V) -> R<Option<(V, V)>> {
+        if self.m_differ(w, y) != 1 {
+            return Ok(None);
+        }
+        let ((_, lw, sw), (_, ly, sy)) = (self.const_head(w).unwrap(), self.const_head(y).unwrap());
+        if !self.levels_equiv(lw, ly)? {
+            return Ok(None);
+        }
+        let i = self.sp.args(sw).iter().zip(self.sp.args(sy)).position(|(a, b)| a != b).unwrap();
+        let (x, z) = (self.sp.args(sw)[i], self.sp.args(sy)[i]);
+        Ok(Some((self.force(x)?, self.force(z)?)))
+    }
+
+    /// The same operation applied to as many operands on both sides?
+    fn m_same_op(&self, w: V, y: V) -> bool {
+        let (Some((rw, _, sw)), Some((ry, _, sy))) = (self.const_head(w), self.const_head(y)) else { return false };
+        self.canon_of_row(rw) == self.canon_of_row(ry) && self.sp.len(sw) == self.sp.len(sy) && !self.spine_has_proj(sw) && !self.spine_has_proj(sy)
     }
 
     /// A meeting of two forms under a common head by their arguments, under
@@ -10126,17 +10177,22 @@ impl Worker {
     /// time one runs out.
     fn race_m(&mut self, a: V, b: V, allow: &mut u32) -> R<bool> {
         const RECENT: usize = 8;
-        let origin = [a, b];
+        let mut origin = [a, b];
         let mut cur = [a, b];
         let mut seen: [FxHashSet<V>; 2] = Default::default();
         let mut recent: [smallvec::SmallVec<[V; RECENT]>; 2] = Default::default();
         let mut side = 0;
         let mut waits = [false; 2];
+        // both sides waited on the same operation and its operands did not
+        // meet: a waiting side steps by the operation's definition once the
+        // other side cannot step (it waits too, or is stuck)
+        let mut by_def = false;
+        let mut stuck = [false; 2];
         let mut step_allow = [*allow; 2];
         loop {
             self.tick()?;
             let o = side ^ 1;
-            if waits[side] {
+            if stuck[side] || (waits[side] && !(by_def && (waits[o] || stuck[o]))) {
                 side = o;
                 continue;
             }
@@ -10151,33 +10207,102 @@ impl Worker {
             // steps cost at most twice what they would alone, and a cheap
             // meeting is never behind an expensive step.
             let c = cur[side];
-            let w = match self.attempt(Att::MStep, step_allow[side], |s| s.m_step(c))? {
+            let d = waits[side];
+            let w = match self.attempt(Att::MStep, step_allow[side], |s| s.m_step(c, d))? {
                 Some(w) => w,
                 None => {
                     step_allow[side] = step_allow[side].saturating_mul(2);
+                    if d && stuck[o] {
+                        // nothing else can step: the round's stop ends it
+                        continue;
+                    }
                     side = o;
                     continue;
                 }
             };
-            let Some(w) = w else { return Ok(false) };
+            let Some(w) = w else {
+                // stuck: a waiting other side still has its definition
+                if by_def && waits[o] {
+                    stuck[side] = true;
+                    waits[side] = false;
+                    side = o;
+                    continue;
+                }
+                // neither side steps. Under a common head with one
+                // argument that differs, the sides are that argument's
+                // (congruence): M goes on there, in place
+                if !self.args_no(cur[0], cur[1])
+                    && let Some((x, y)) = self.m_descend(cur[0], cur[1])?
+                {
+                    if x == y {
+                        return Ok(true);
+                    }
+                    cur = [x, y];
+                    origin = cur;
+                    seen = Default::default();
+                    recent = Default::default();
+                    waits = [false; 2];
+                    stuck = [false; 2];
+                    by_def = false;
+                    continue;
+                }
+                return Ok(false);
+            };
             if w == MWAIT {
                 waits[side] = true;
                 if waits[o] {
                     // both waiting: the same operation meets by its
                     // operands, under the allowance, doubled each time it
-                    // runs out, until the round's stop (CFSG's totalC: the
-                    // sides come to `x * c + List.sum ..` and `x * c + (..
-                    // + 0)`, the second operands a comparison of the same
-                    // shape one element shorter); another operation, or
-                    // operands found different: M's steps are R's
+                    // runs out (CFSG's totalC: the sides come to `x * c +
+                    // List.sum ..` and `x * c + (.. + 0)`, the second
+                    // operands a comparison of the same shape one element
+                    // shorter). Operands that did not meet:
+                    // - one pair differs and was found different: M's
+                    //   steps are R's (out), as for another operation;
+                    // - one pair differs, undecided: the sides are that
+                    //   pair (congruence), M goes on there in place;
+                    // - several differ: the operands may still agree after
+                    //   a step of the operation's own recursion (`(x + 1) +
+                    //   1` against `x + 2`: Arena's
+                    //   unfold-before-literal-fallback), so the sides go on
+                    //   by its definition; so does an operation facing a
+                    //   side that has no definition to step by (`Nat.succ`)
                     match self.m_meet(cur[0], cur[1], allow)? {
-                        Some(r) => return Ok(r),
-                        None => continue,
+                        Some(true) => return Ok(true),
+                        r => {
+                            let differ = self.m_differ(cur[0], cur[1]);
+                            if differ == 1 {
+                                if r.is_some() {
+                                    return Ok(false);
+                                }
+                                if let Some((x, y)) = self.m_descend(cur[0], cur[1])? {
+                                    if x == y {
+                                        return Ok(true);
+                                    }
+                                    cur = [x, y];
+                                    origin = cur;
+                                    seen = Default::default();
+                                    recent = Default::default();
+                                    waits = [false; 2];
+                                    stuck = [false; 2];
+                                    by_def = false;
+                                    continue;
+                                }
+                            }
+                            by_def = by_def || differ >= 2 || self.delta_info(cur[0]).is_none() || self.delta_info(cur[1]).is_none();
+                            if !by_def {
+                                match r {
+                                    Some(_) => return Ok(false),
+                                    None => continue,
+                                }
+                            }
+                        }
                     }
                 }
                 side = o;
                 continue;
             }
+            waits[side] = false;
             cur[side] = w;
             // identity against every earlier form of the other side
             if w == origin[o] || seen[o].contains(&w) {
