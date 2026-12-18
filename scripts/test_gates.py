@@ -15,7 +15,7 @@ class GateTests(unittest.TestCase):
         root = self.root = Path(tmp.name)
         scripts = root / "scripts"
         scripts.mkdir()
-        for script in ("gates.sh", "gates_all.sh", "parity.sh", "run_tests.sh"):
+        for script in ("gates.sh", "gates_all.sh", "parity.sh", "run_tests.sh", "run_perf.sh"):
             shutil.copy(Path(__file__).with_name(script), scripts)
 
         def executable(name, code):
@@ -49,7 +49,7 @@ case "$1" in
     fi
     echo "${DEEP_TEXT:-accepted}"; exit "${DEEP_RC:-0}" ;;
   */case_bad.ndjson) echo 'rejected: wrong type'; exit "${BAD_RC:-1}" ;;
-  bad/*|*/bad_*) echo 'rejected: wrong type'; exit "${BAD_RC:-1}" ;;
+  bad/*|*/bad_*) echo "${BAD_TEXT:-rejected: wrong type}"; exit "${BAD_RC:-1}" ;;
   */rejection.susz) echo 'rejected: wrong type'; exit 1 ;;
   */decline.susz) echo 'declined: unsupported'; exit 2 ;;
 esac
@@ -79,6 +79,7 @@ esac
         result = subprocess.run(command, cwd=self.root, env={**self.env, **env},
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stdout + result.stderr)
+        return result.stdout
 
     def test_valid_suite_and_explicit_corpus_skip(self):
         self.check(True)
@@ -91,6 +92,48 @@ esac
         self.check(False)
         (self.root / "arena/good/pass.ndjson").unlink()
         self.check(False)
+
+    def test_perf_verdicts_and_measurements(self):
+        # Fake the cap and timer. No platform-specific counters are needed.
+        cap = self.root / "test cap"
+        cap.write_text("""#!/bin/bash
+shift 2
+[ "$2" = -o ] || exit 3
+case "$4" in
+  -l) rss=2097152; n=4 ;;
+  -f) rss=2048; n=5 ;;
+  *) exit 3 ;;
+esac
+if [ -z "$NO_TIME" ]; then
+  printf '0.04 real\n%s maximum resident set size\n' "$rss" > "$3"
+fi
+shift "$n"
+[ -f "$2" ] && [ "$3" = 4 ] || exit 3
+exec "$@"
+""")
+        cap.chmod(0o755)
+        self.checker = "./checker"
+        arena = self.root / "perf suite"
+
+        def check(ok, **env):
+            return self.check(ok, "run_perf.sh", "4", CAP="./test cap", ARENA_TESTS=str(arena), **env)
+
+        check(False)
+        for group in ("good", "bad"):
+            case = arena / group / "perf/with spaces.ndjson"
+            case.parent.mkdir(parents=True)
+            case.touch()
+        for os_type in ("darwin", "linux-gnu"):
+            out = check(True, OSTYPE=os_type)
+            self.assertEqual(out.count("2MiB"), 2)
+            self.assertEqual(out.count("0.04s"), 2)
+        check(False, NO_TIME="1")
+        check(False, BAD_RC="0", BAD_TEXT="accepted")
+        self.assertIn("declined:", check(False, BAD_RC="2", BAD_TEXT="declined: unsupported"))
+        check(False, BAD_RC="137")
+        check(False, ARENA_RC="142")
+        case.unlink()
+        check(False)
 
     def test_missing_vectors_and_subset_runner(self):
         runner = self.root / "tests/only.sh"
