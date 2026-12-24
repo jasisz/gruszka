@@ -1138,6 +1138,85 @@ pub(crate) enum Att {
 pub const ATT_KINDS: usize = 13;
 pub const ATT_NAMES: [&str; ATT_KINDS] = ["r0", "r", "k", "m", "kpair", "meet", "n", "refute", "args", "derive", "mstep", "rargs", "runf"];
 
+/// The exact fallback for canonical applications. Group consecutive
+/// environments so only the low half of their id is stored per key.
+/// A separate table handles large level substitutions.
+#[derive(Default)]
+struct CanonCache {
+    groups: Vec<FxHashMap<(u32, u32), V>>,
+    wide: FxHashMap<(u32, u32, u32), V>,
+}
+
+impl CanonCache {
+    #[inline]
+    fn packed(env: u32, ls: u32) -> (usize, u32) {
+        // EMPTY goes in the first group. All environment ids remain
+        // distinct, including the ids on either side of a group boundary.
+        let e = env.wrapping_add(1);
+        ((e >> 16) as usize, (e << 16) | ls)
+    }
+
+    fn get(&self, t: u32, env: u32, ls: u32) -> Option<V> {
+        if ls > u16::MAX as u32 {
+            return self.wide.get(&(t, env, ls)).copied();
+        }
+        let (group, key) = Self::packed(env, ls);
+        self.groups.get(group)?.get(&(t, key)).copied()
+    }
+
+    fn insert(&mut self, t: u32, env: u32, ls: u32, v: V) {
+        if ls > u16::MAX as u32 {
+            self.wide.insert((t, env, ls), v);
+            return;
+        }
+        let (group, key) = Self::packed(env, ls);
+        if group >= self.groups.len() {
+            self.groups.resize_with(group + 1, Default::default);
+        }
+        self.groups[group].insert((t, key), v);
+    }
+
+    fn clear(&mut self) {
+        self.groups.truncate(1);
+        if let Some(first) = self.groups.first_mut() {
+            clear_table(first);
+        }
+        clear_table(&mut self.wide);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.wide.len() + self.groups.iter().map(|m| m.len()).sum::<usize>()
+    }
+}
+
+#[test]
+fn canonical_cache_distinguishes_full_keys_across_clear() {
+    let mut cache = CanonCache::default();
+    let mut keys = Vec::new();
+    for t in [0, 1, 1 << 24, u32::MAX - 1] {
+        for e in [EMPTY, 0, 1, 65534, 65535, 65536, (1 << 24) - 2,
+                  (1 << 24) - 1, 1 << 24, (1 << 28) - 1] {
+            for ls in [0, 1, 255, 256, 65535, 65536, u32::MAX] {
+                keys.push((t, e, ls));
+            }
+        }
+    }
+    for offset in [0, 1000] {
+        for (i, &(t, e, ls)) in keys.iter().enumerate() {
+            assert_eq!(cache.get(t, e, ls), None);
+            cache.insert(t, e, ls, 42);
+            cache.insert(t, e, ls, offset + i as u32);
+        }
+        assert_eq!(cache.len(), keys.len());
+        for (i, &(t, e, ls)) in keys.iter().enumerate() {
+            assert_eq!(cache.get(t, e, ls), Some(offset + i as u32));
+        }
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+}
+
 pub struct Worker {
     pub env: &'static Env<'static>,
     pub m: u32,
@@ -1430,7 +1509,7 @@ pub struct Worker {
     /// with the count, and when `cgen` moves from `canon_gen`)
     canon_lost: u32,
     canon_gen: u32,
-    canon_own: FxHashMap<(u32, u32, u32), V>,
+    canon_own: CanonCache,
     /// slot masks of the direct-mapped tables, sized per session (`dm_shift`)
     dmm: DmMasks,
     /// Inference front: (term, environment, levels, generation, type,
@@ -2520,7 +2599,7 @@ impl Worker {
         self.p1_active = false;
         if self.canon_lost != 0 {
             self.canon_lost = 0;
-            clear_map!(self.canon_own);
+            self.canon_own.clear();
         }
         if self.p2_on {
         }
@@ -4551,17 +4630,17 @@ impl Worker {
     #[inline(never)]
     fn canon_kept(&mut self, t: u32, env: u32, ls: u32) -> Option<V> {
         if self.canon_gen != self.cgen {
-            clear_map!(self.canon_own);
+            self.canon_own.clear();
             self.canon_gen = self.cgen;
         }
-        self.canon_own.get(&(t, env, ls)).copied()
+        self.canon_own.get(t, env, ls)
     }
 
     #[cold]
     #[inline(never)]
     fn canon_keep(&mut self, t: u32, env: u32, ls: u32, v: V) {
         if self.canon_gen == self.cgen {
-            self.canon_own.insert((t, env, ls), v);
+            self.canon_own.insert(t, env, ls, v);
         }
     }
 
