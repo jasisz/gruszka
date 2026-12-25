@@ -90,7 +90,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "gruszka"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "mimalloc",
  "num-bigint",
@@ -214,9 +214,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "susz"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d2b3289f9ba6159ae591e85d6a0b5fee5a2ab355cb898fcbdfbb278939fb297"
+checksum = "af4d975d553d11a99fabbc77a28d0a6ec39a3ac47ff910ddde6c87950a0c5f32"
 dependencies = [
  "dashu-int",
  "memmap2",

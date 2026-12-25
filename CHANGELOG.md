@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2
+
+An export that declares the anonymous name is declined, no longer rejected:
+Lean accepts such a declaration, and Susz cannot hold it (susz 0.8.1). Every
+other verdict is as in 0.4.1.
+
 ## 0.4.1
 
 Soundness fix, please update: 0.4.0 and 0.3.8 accept proofs of `False`
