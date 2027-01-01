@@ -1380,7 +1380,7 @@ pub struct Env<'f> {
     pub consts: Consts,
     /// Raw name id to constant row (`NONE`).
     pub row_of_name: Vec<u32>,
-    /// Declaration index to its first row and number of rows.
+    /// Declaration index to its first row and nonzero number of rows.
     pub decl_rows: Vec<(u32, u32)>,
     /// Declaration index: duplicate universe parameter names.
     pub decl_dup_params: Vec<bool>,
@@ -2039,6 +2039,11 @@ fn load_into<'f>(
     // duplicate universe params by value
     let mut decl_dup = ld.decl_dup;
     for (d, &(first, n)) in ld.decl_rows.iter().enumerate() {
+        // Scheduling and tracing both read the first row. An empty
+        // inductive block has none, even if another declaration follows.
+        if n == 0 {
+            return Err(LoadError::Reject("inductive declaration without types".into()));
+        }
         for r in first..first + n {
             let lp = &ld.consts[r as usize].lparams;
             for i in 0..lp.len() {
