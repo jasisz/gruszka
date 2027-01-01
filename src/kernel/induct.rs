@@ -400,7 +400,16 @@ impl Worker {
                     stack.push((self.tb(t), depth, inside));
                     stack.push((self.let_body(t), depth + 1, inside));
                 }
-                PROJ => stack.push((self.ta(t), depth, inside)),
+                PROJ => {
+                    // a projection reads the constructor
+                    if ind.canon.contains(&self.env.canon(self.proj_name(t))) {
+                        if !inside {
+                            return Ok(false);
+                        }
+                        found = true;
+                    }
+                    stack.push((self.ta(t), depth, inside));
+                }
                 k if is_lam(k) || is_pi(k) => {
                     stack.push((self.ta(t), depth, inside));
                     stack.push((self.tb(t), depth + 1, inside));
@@ -487,7 +496,7 @@ impl Worker {
                     || self.refs_outside_nested(ind, refs, self.tb(t), env, depth)?
                     || self.refs_outside_nested(ind, refs, b, env, depth + 1)?
             }
-            PROJ => self.refs_outside_nested(ind, refs, self.ta(t), env, depth)?,
+            PROJ => ind.canon.contains(&self.env.canon(self.proj_name(t))) || self.refs_outside_nested(ind, refs, self.ta(t), env, depth)?,
             k if is_lam(k) || is_pi(k) => {
                 self.refs_outside_nested(ind, refs, self.ta(t), env, depth)?
                     || self.refs_outside_nested(ind, refs, self.tb(t), env, depth + 1)?
@@ -1846,29 +1855,29 @@ impl Worker {
         }
 
         // ---- constructor types (the block's types visible now)
-        // A constructor naming the block's constructors or recursors only
+        // A constructor using the block's constructors or recursors only
         // in nested arguments (`Phantom T T.base`) is checked with them
-        // declared: Lean checks it with auxiliary types in place of those
-        // occurrences, and the arguments once the block exists.
+        // declared: Lean before 4.38 checks it with auxiliary types in place
+        // of those occurrences, and the arguments once the block exists.
+        // Lean 4.38, whose exports have the flags, checks the arguments
+        // before. Such constructors come last: what is inferred with the
+        // block's constructors visible stays in the caches. What remains
+        // reads them in the nested arguments too; where Lean has no such
+        // constants yet, refs_outside_nested rejects.
         let refs: Vec<u32> = ctors.iter().chain(recs.iter()).map(|&r| self.canon_of_row(r)).collect();
         let mut late: Vec<u32> = Vec::new();
         self.self_vis = 1;
         for &cr in &ctor_order {
             let ty = self.ci(cr).ty;
-            if self.refs_only_in_nested_args(&ind, &refs, ty)? {
-                late.push(cr);
-                self.self_vis = 3;
-                let r = self.check_type(ty);
-                self.self_vis = 1;
-                r?;
+            if tflags.is_none() && self.refs_only_in_nested_args(&ind, &refs, ty)? {
+                late.push(ty);
             } else {
                 self.check_type(ty)?;
             }
         }
-        // what remains reads them in the nested arguments too; where Lean
-        // has no such constants yet, refs_outside_nested rejects
-        if !late.is_empty() {
+        for ty in late {
             self.self_vis = 3;
+            self.check_type(ty)?;
         }
 
         // ---- nested occurrences: auxiliary types, until none is new

@@ -8437,7 +8437,7 @@ impl Worker {
             return reject("projection: wrong number of structure type arguments");
         }
         let crow = self.row_of(c0);
-        if crow == NONE {
+        if crow == NONE || !self.visible(crow) {
             return reject("projection: missing constructor");
         }
         if self.ll_get(illr).len() != self.ci(crow).lparams.len() {
