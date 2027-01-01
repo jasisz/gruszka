@@ -56,11 +56,11 @@ enum Node {
     Leaf(Option<u32>),
     /// the slot whose whnf picks the branch, the branches' range
     Split { slot: u16, start: u32, len: u16 },
-    /// a slot whose recursor is a structure's (one branch): the slot is
-    /// only forced, as the recursor's rule forces its major before structure
-    /// eta; a constructor application takes the branch, anything else (which
-    /// the kernel would expand by eta) unfolds as before
-    Eta { slot: u16, branch: u32 },
+    /// a slot whose recursor, row `rec`, is a structure's (one branch): the
+    /// slot is only forced, as the recursor's rule forces its major, and
+    /// expanded by structure eta where that rule does it; a constructor
+    /// application takes the branch, anything else unfolds as before
+    Eta { slot: u16, branch: u32, rec: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -261,7 +261,8 @@ impl Worker {
     }
 
     /// The loop whose fired states are noted past `fb` ended at `r`: each
-    /// gets `r` as its whnf (all of them reduce to it by head steps). A
+    /// gets `r` as its whnf (all of them reduce to it by head steps, or to
+    /// something equal by the structure eta of a guard). A
     /// fired result is not kept as the state's unfolding (lazy delta reads
     /// that one step at a time), so without this a later loop that comes to
     /// the same state fires again where an unfolding would have found its
@@ -560,7 +561,7 @@ impl Worker {
             if len != 1 {
                 return Ok(None);
             }
-            return Ok(Some(self.rule_node(Node::Eta { slot: s as u16, branch: start })));
+            return Ok(Some(self.rule_node(Node::Eta { slot: s as u16, branch: start, rec: rrow })));
         }
         Ok(Some(self.rule_node(Node::Split { slot: s as u16, start, len })))
     }
@@ -619,9 +620,9 @@ impl Worker {
 
     /// The unsplit slot whose variable is the major premise a recursor in
     /// `r` waits on (through recursors waiting on recursors), with the
-    /// recursor. Not K-like recursors and not structures: they reduce
-    /// without bringing the major to a constructor (K, structure eta), and
-    /// a guard would bring it there.
+    /// recursor. Not K-like recursors: they reduce without bringing the
+    /// major to a constructor, and a guard would bring it there. A structure's
+    /// only at the root of the form, where the guard does what its rule does.
     fn rule_blocker(&mut self, r: V, slots: &[Slot]) -> R<Option<(usize, u32, u32, bool)>> {
         let r0 = r;
         let mut r = r;
@@ -806,9 +807,19 @@ impl Worker {
                     let _ = n0;
                     node = br.node;
                 }
-                Node::Eta { slot, branch } => {
+                Node::Eta { slot, branch, rec } => {
                     let br = self.rl.branches[branch as usize];
-                    let x = self.force(bind[slot as usize])?;
+                    let mut x = self.force(bind[slot as usize])?;
+                    // rec_rule's step on a major that is no constructor
+                    // application. Not while a rule is derived: the call
+                    // unfolds as before then, and the derivation counts it
+                    if !self.rl.deriving
+                        && !matches!(self.val(x), Val::Lit(_))
+                        && !self.is_ctor_app_only(x)
+                        && let Some(ind) = self.env.rec_major(&self.tr, rec)
+                    {
+                        x = self.to_ctor_when_structure(rec, ind, x)?;
+                    }
                     let Some((crow, cllr, spine)) = self.const_head(x) else { break };
                     let Some(cargs) = self.app_args(spine) else { break };
                     if self.canon_of_row(crow) != br.canon || cargs.len() != br.nargs as usize || (cllr != br.llr && self.ll_get(cllr) != self.ll_get(br.llr)) {

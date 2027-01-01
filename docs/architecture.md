@@ -1166,8 +1166,10 @@ to `r` with the `ai` put in.
 
 Soundness: each guard does what the recursor's rule would do with the
 same major at the same point of the reference's reduction, and a leaf is
-a reduct of the call; nothing is answered without the kernel's own steps
-behind it. The knobs build's `SK_RULE_CHECK=1` compares every fired result
+a reduct of the call, or equal to one by the structure eta a guard did (a
+branch that returns the major `x` itself gives `mk ps x.0 ..`); nothing is
+answered without the kernel's own steps behind it. The knobs build's
+`SK_RULE_CHECK=1` compares every fired result
 outside attempts with the state's plain unfolding by `defeq` and panics on
 a difference (inside attempts a `false` may only mean "not within the
 budget"); with `SK_RULE_HOT=1` (every candidate derived at its first
@@ -1195,10 +1197,14 @@ matchers and rule fires by constant.
   recursor of a structure (`Fin.rec` in `List.get._f`'s match on the index),
   which reduces without its major in whnf. Such a recursor at the root of the
   form, eliminating into every sort, waiting on a variable, is now split too:
-  its guard only forces the slot, as the recursor's rule forces its major
-  before structure eta, and takes the branch when that is a constructor
-  application (then the rule reads its fields, as iota does); anything else
-  unfolds as before. `List.get._f` takes the list, the `Fin` and the index
+  its guard only forces the slot, as the recursor's rule forces its major,
+  and never asks for its whnf (it may have none). A major that is neither a
+  constructor application nor a literal it expands by structure eta, as the
+  recursor's rule does (`to_ctor_when_structure`), and it takes the branch
+  if the constructor, its levels and the argument count fit; anything else
+  unfolds as before. While a rule is derived the guards do not expand: a
+  call unfolds as before, and the derivation counts it.
+  `List.get._f` takes the list, the `Fin` and the index
   literal in one fire per cell, where it fired on the list and then took
   `Fin.rec` and `Nat.casesOn` itself.
 - *Derivations stop at Nat operations (`SK_RULE_NATSTOP=0` in knobs:
