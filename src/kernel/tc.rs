@@ -4991,7 +4991,7 @@ impl Worker {
         self.mentions_ter(term, env, &|i| i == fv, fuel)
     }
     /// Does `v` mention a variable `p` takes? None: out of fuel.
-    fn mentions_fvr<P: Fn(u32) -> bool>(&mut self, v: V, p: &P, fuel: &mut u32) -> Option<bool> {
+    pub(super) fn mentions_fvr<P: Fn(u32) -> bool>(&mut self, v: V, p: &P, fuel: &mut u32) -> Option<bool> {
         if v == HOLE || !self.has_fvar(v) {
             return Some(false);
         }

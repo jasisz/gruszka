@@ -823,27 +823,39 @@ impl Worker {
         Ok(None)
     }
 
-    /// The application of constant term `f` to `args` (under `e`, `depth`
-    /// binders deep) is a nested occurrence: J an inductive type declared
-    /// before, its parameters mentioning the block in the syntax (through
-    /// the auxiliary types' arguments, not through what a beta step put
-    /// in). Returns its auxiliary type.
-    fn site_t(&mut self, ind: &Ind, f: u32, args: &[u32], e: PEnv, ls: u32, depth: u32) -> R<Option<usize>> {
-        let jrow = self.env.row(self.ta(f));
-        if jrow == NONE || !self.visible(jrow) || ind.canon.contains(&self.canon_of_row(jrow)) {
-            return Ok(None);
-        }
-        let CKind::Induct { nparams: jnp, .. } = &self.ci(jrow).kind else { return Ok(None) };
-        let jnp = *jnp as usize;
-        if args.len() < jnp {
-            return Ok(None);
-        }
-        let mut nested = false;
-        for &a in &args[..jnp] {
-            if self.occ_term(a, e.base, depth + e.ntop, &ind.canon)? {
-                nested = true;
-                break;
+    /// The application of term `f`, a constant or a variable, to `args`
+    /// (under `e`, `depth` binders deep) is a nested occurrence: J an
+    /// inductive type declared before, its parameters mentioning the block
+    /// in the syntax (through the auxiliary types' arguments, not through
+    /// what a beta step put in). A parameter is what it stands for (`F A`
+    /// with `F := List` and `A := T` is `List T`), as in `scan_nested`; a
+    /// variable a beta or zeta step bound is no syntax, and no occurrence.
+    /// Returns the auxiliary type, how many of `args` are its parameters,
+    /// and the indices the variable's value holds.
+    fn site_t(&mut self, ind: &Ind, f: u32, args: &[u32], e: PEnv, ls: u32, depth: u32) -> R<Option<(usize, usize, Vec<V>)>> {
+        let (jrow, jllr, mut held) = match self.tk(f) {
+            CONST => (self.env.row(self.ta(f)), self.lsub_ll(f, ls), Vec::new()),
+            BVAR if self.ta(f) >= depth + e.ntop => {
+                let v = self.env_get(e.base, self.ta(f) - depth - e.ntop)?;
+                match self.val_app_head(v)? {
+                    Some(x) => x,
+                    None => return Ok(None),
+                }
             }
+            _ => return Ok(None),
+        };
+        let Some((jnp, _)) = self.foreign_ind(ind, jrow) else { return Ok(None) };
+        if held.len() + args.len() < jnp {
+            return Ok(None);
+        }
+        let idx = held.split_off(held.len().min(jnp));
+        let k = jnp - held.len();
+        let mut nested = false;
+        for &a in &held {
+            nested = nested || self.occ_val(a, &ind.canon)?;
+        }
+        for &a in &args[..k] {
+            nested = nested || self.occ_term(a, e.base, depth + e.ntop, &ind.canon)?;
         }
         if !nested {
             return Ok(None);
@@ -857,13 +869,12 @@ impl Worker {
                 g = self.push_env(dummy, g);
             }
         }
-        let mut ps = Vec::with_capacity(jnp);
-        for &a in &args[..jnp] {
+        let mut ps = held;
+        for &a in &args[..k] {
             ps.push(self.thunk(a, g, ls)?);
         }
-        let jllr = self.lsub_ll(f, ls);
         match self.aux_of(ind, jrow, jllr, &ps)? {
-            Some(j) => Ok(Some(j)),
+            Some(j) => Ok(Some((j, k, idx))),
             None => decline("nested occurrence without its auxiliary type"),
         }
     }
@@ -954,11 +965,7 @@ impl Worker {
                         f = self.ta(f);
                     }
                     args.reverse();
-                    if self.tk(f) == CONST {
-                        if self.site_t(ind, f, &args, e, ls, depth)?.is_some() {
-                            return Ok(true);
-                        }
-                    } else if self.has_site(ind, Cl::T(f, e, ls), depth)? {
+                    if self.site_t(ind, f, &args, e, ls, depth)?.is_some() || self.has_site(ind, Cl::T(f, e, ls), depth)? {
                         return Ok(true);
                     }
                     for a in args {
@@ -1023,19 +1030,22 @@ impl Worker {
         Ok(true)
     }
 
-    /// A closure argument as its replaced value.
+    /// A closure argument as its replaced value. Lean reduces the head of
+    /// the field, never an argument: an occurrence the steps taken here drop
+    /// (`p (let x := List T; Nat)`) is still in Lean's, so the argument then
+    /// stays the closure.
     fn r_arg(&mut self, ind: &Ind, a: Ent) -> R<V> {
         match a {
             Ent::Val(v) => Ok(v),
             Ent::Beta(c) => {
                 if self.has_site(ind, c, 0)? {
                     match self.lean_head(ind, c, Vec::new(), false)? {
-                        Rh::Val(v) => Ok(v),
+                        Rh::Val(v) if self.occ_val(v, &ind.canon)? => return Ok(v),
+                        Rh::Val(_) => {}
                         Rh::Pi(..) => unreachable!(),
                     }
-                } else {
-                    self.cl_plain(c)
                 }
+                self.cl_plain(c)
             }
         }
     }
@@ -1102,19 +1112,15 @@ impl Worker {
                             f = self.ta(f);
                         }
                         args.reverse();
-                        if self.tk(f) == CONST {
-                            if let Some(j) = self.site_t(ind, f, &args, e, ls, 0)? {
-                                // the indices as they are (Lean's replacement
-                                // does not enter the occurrence it replaced)
-                                let jnp = ind.types[j].pargs.len();
-                                let g = self.genv(e)?;
-                                let mut idx = Vec::with_capacity(args.len() - jnp);
-                                for &a in &args[jnp..] {
-                                    idx.push(self.thunk(a, g, ls)?);
-                                }
-                                let m = self.mark_app(ind, j, &idx)?;
-                                return self.rh_apply(ind, m, pend);
+                        if let Some((j, k, mut idx)) = self.site_t(ind, f, &args, e, ls, 0)? {
+                            // the indices as they are (Lean's replacement
+                            // does not enter the occurrence it replaced)
+                            let g = self.genv(e)?;
+                            for &a in &args[k..] {
+                                idx.push(self.thunk(a, g, ls)?);
                             }
+                            let m = self.mark_app(ind, j, &idx)?;
+                            return self.rh_apply(ind, m, pend);
                         }
                         for &a in args.iter().rev() {
                             pend.push(Ent::Beta(Cl::T(a, e, ls)));
@@ -1220,7 +1226,41 @@ impl Worker {
         } else if self.valid_ind_app_val(ind, t, false)?.is_some() {
             return Ok(());
         }
+        if self.waits_for_abs(t)? {
+            return decline("a nested occurrence under a lambda that a reduction applies");
+        }
         reject("invalid occurrence of the inductive type in a constructor argument")
+    }
+
+    /// Is `t`, which is stuck, waiting for an abstracted binder (through
+    /// recursors waiting on recursors)? Lean has the lambda there and goes
+    /// on. Rule K compares types instead: any abstracted binder counts.
+    fn waits_for_abs(&mut self, mut t: V) -> R<bool> {
+        if self.ind_memo.abs.is_empty() {
+            return Ok(false);
+        }
+        loop {
+            self.tick()?;
+            let Val::Neu { head, spine } = self.val(t) else { return Ok(false) };
+            let major = match head {
+                Head::FVar(i) => return Ok(self.abs_of(i).is_some()),
+                Head::Stuck(x) => Some(x),
+                Head::Const(r, _) => {
+                    let i = match self.ci(r).kind {
+                        CKind::Rec { k: true, .. } => {
+                            let abs: Vec<u32> = self.ind_memo.abs.iter().map(|&(i, _)| i).collect();
+                            return Ok(self.mentions_fvr(t, &|i| abs.contains(&i), &mut (1 << 16)) != Some(false));
+                        }
+                        CKind::Rec { nparams, nindices, nmotives, nminors, .. } => nparams + nmotives + nminors + nindices,
+                        CKind::Quot { kind: 2 } => 5,
+                        _ => return Ok(false),
+                    };
+                    self.spine(spine).get(i as usize).copied()
+                }
+            };
+            let Some(x) = major else { return Ok(false) };
+            t = self.whnf(x)?;
+        }
     }
 
     /// An abstracted binder brought to the head applied to `spine`: the
