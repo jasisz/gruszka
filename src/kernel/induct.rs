@@ -2006,7 +2006,19 @@ impl Worker {
                 if i < npj {
                     return reject("constructor has fewer binders than parameters");
                 }
-                if !aux {
+                if aux {
+                    // Lean checks `Jaux As is` like the block's own return
+                    // types: no index mentions the block. `refl : Is A A`
+                    // nested at `A := T` would make T an index of a type T
+                    // is made from, and prove False
+                    let mut f = t;
+                    for _ in 0..ind.types[ti].nidx {
+                        if self.tk(f) != APP || self.occ_term(self.tb(f), e, 0, &canon)? {
+                            return reject(format!("invalid return type for constructor {} in a nested occurrence", env.name_str(cname)));
+                        }
+                        f = self.ta(f);
+                    }
+                } else {
                     if !self.valid_ind_app_term(&ind, t, i, ti, e)? {
                         return reject(format!("invalid return type for constructor {}", env.name_str(cname)));
                     }
