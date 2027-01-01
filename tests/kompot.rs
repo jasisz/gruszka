@@ -209,3 +209,42 @@ fn byte_reads_follow_the_conversion_and_helper_even_when_declared_later() {
         std::fs::remove_file(f).unwrap();
     }
 }
+
+#[test]
+fn changing_only_the_annotation_body_invalidates_the_recursor() {
+    use susz::kompot::{Kompot, Outcome};
+    let src = tmp("annotation.ndjson");
+    let sp = tmp("annotation.susz");
+    let k = tmp("annotation.kompot");
+    for (case, original, other) in [("unary", "outParam", "semiOutParam"), ("binary", "optParam", "autoParam")] {
+        for name in [original, other] {
+            let pack = |label| {
+                let path = format!("tests/adv/{label}_annotation_{case}.ndjson");
+                let text = std::fs::read_to_string(path).unwrap().replace(original, name);
+                std::fs::write(&src, text).unwrap();
+                susz::pack::pack_to_vec(&src, &susz::pack::Options { threads: 1 }).unwrap().0
+            };
+            let good = pack("good");
+            let bad = pack("bad");
+            std::fs::write(&sp, &good).unwrap();
+            let (rc, out, err) = run(&["--brew", &k, &sp, "1"]);
+            assert_eq!(rc, 0, "{name} {out}{err}");
+            let brewed = Kompot::read(&std::fs::read(&k).unwrap()).unwrap();
+            for (bytes, same) in [(&good, true), (&bad, false)] {
+                let (carried, _) = susz::carry::carry(&good, &brewed, bytes, 1).unwrap();
+                assert_eq!(*carried.outcomes.last().unwrap() == Outcome::Carried, same, "{name}");
+                std::fs::write(&sp, bytes).unwrap();
+                std::fs::write(&k, carried.to_bytes()).unwrap();
+                let sample = if same { "10000" } else { "0" };
+                let (rc, out, err) = run(&["--drink", &k, "--kompot-sample", sample, &sp, "1"]);
+                assert_eq!(rc, i32::from(!same), "{name} {out}{err}");
+                if !same {
+                    assert!(out.contains("rejected: D:"), "{name} {out}{err}");
+                }
+            }
+        }
+    }
+    for path in [src, sp, k] {
+        std::fs::remove_file(path).unwrap();
+    }
+}

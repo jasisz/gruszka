@@ -2849,15 +2849,9 @@ impl Worker {
         self.fresh(d)
     }
 
-    /// Kompot: an annotation stripped by its name relies on that constant
-    fn ann_read(&self, c: u32) {
-        let r = self.env.known_row(c);
-        if r != NONE {
-            self.tr.builtin(r);
-        }
-    }
-    /// Lean's `consume_type_annotations`: `outParam α`, `semiOutParam α`,
-    /// `optParam α d`, `autoParam α t` are `α` (by the constant's name).
+    /// Lean consumes these annotations when generating recursors. An
+    /// export supplies their definitions, so check that dropping a wrapper
+    /// preserves this binder's domain before comparing recursor syntax.
     fn sx_consume(&mut self, ind: &Ind, mut x: Sx) -> R<Sx> {
         loop {
             let n = self.sx_norm(x)?;
@@ -2865,16 +2859,36 @@ impl Worker {
                 return Ok(n);
             }
             let Some((h, args)) = self.sx_view(n)? else { return Ok(n) };
-            let Atom::Const(c, _) = self.sx_atom(h) else { return Ok(n) };
-            if args.len() == 1 && (c == ind.ann[0] || c == ind.ann[1]) {
-                self.ann_read(c);
-                x = args[0];
-            } else if args.len() == 2 && (c == ind.ann[2] || c == ind.ann[3]) {
-                self.ann_read(c);
-                x = args[0];
+            let Atom::Const(c, levels) = self.sx_atom(h) else { return Ok(n) };
+            let arity = if c == ind.ann[0] || c == ind.ann[1] {
+                1
+            } else if c == ind.ann[2] || c == ind.ann[3] {
+                2
             } else {
                 return Ok(n);
+            };
+            if args.len() != arity {
+                return Ok(n);
             }
+            let row = self.env.known_row(c);
+            if row == NONE || !self.visible(row) {
+                return reject("unknown parameter annotation");
+            }
+            self.tr.builtin(row);
+            let info = self.ci(row);
+            if !matches!(info.kind, CKind::Defn { safety: 0, .. }) || levels.len() != info.lparams.len() {
+                return reject("invalid parameter annotation");
+            }
+            // Check each use, including both layers of a nested annotation.
+            // Definitional equality also handles an identity written via an alias.
+            let domain = self.sx_value(n)?;
+            let arg = self.sx_value(args[0])?;
+            let ty = self.infer_val(arg)?;
+            self.sort_of(ty, "parameter annotation")?;
+            if !self.defeq(domain, arg)? {
+                return reject("parameter annotation changes the binder type");
+            }
+            x = args[0];
         }
     }
 }
