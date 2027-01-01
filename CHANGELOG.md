@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.4
+
+**Please update: 0.4.3 accepts two crafted proofs of `False`.** No library we
+know is affected: Init, Std, Cedar, Cslib, Mathlib and GRH are accepted as
+before.
+
+- The constructors of a nested occurrence (`Is T` in a type `T`) may not
+  return the block as an index. 0.4.3 did not check that, and a proof of
+  `False` without axioms passed (#50).
+- `outParam`, `semiOutParam`, `optParam` and `autoParam` were dropped from a
+  binder's type by name alone. An export that defines one of them as something
+  else could prove `False`. The definition is checked now (#47, fixed in #49).
+  Found by [@blanketsucks](https://github.com/blanketsucks).
+- An inductive block without types is rejected; it was a crash (#46, fixed in
+  #48). Found by [@blanketsucks](https://github.com/blanketsucks).
+- A constructor's type may not use the block's own constructors, also not
+  through a projection (#53).
+- The constructors of a nested type are typed after its nested occurrences are
+  replaced, as Lean does it. Some types that Lean rejects were accepted, and
+  some valid ones rejected. We know no proof of `False` from there (#51, #54).
+- A derived rule expands a structure by eta, as the recursor does. This takes
+  about 22% off the Arena's two `magma-list-pair` tests (#52).
+
+All the fixes are by Chris Lundquist
+([@ChrisLundquist](https://github.com/ChrisLundquist)). Thank you!
+
 ## 0.4.3
 
 - **Faster checking of open terms.** The checked type of an application is
