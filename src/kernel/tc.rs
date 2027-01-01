@@ -3621,6 +3621,9 @@ impl Worker {
         // i < l: inside the run
         Ok(self.eslot(s + l - 1 - i))
     }
+    pub fn env_len(&self, env: u32) -> u32 {
+        if env == EMPTY { 0 } else { self.eloc_of(env).1 }
+    }
     /// The neutral value `head` applied to spine `base` and then `extra`,
     /// hash-consed as a whole (milestone 12: one probe, not one per cell).
     #[inline(always)]
@@ -4991,7 +4994,7 @@ impl Worker {
         self.mentions_ter(term, env, &|i| i == fv, fuel)
     }
     /// Does `v` mention a variable `p` takes? None: out of fuel.
-    pub(super) fn mentions_fvr<P: Fn(u32) -> bool>(&mut self, v: V, p: &P, fuel: &mut u32) -> Option<bool> {
+    fn mentions_fvr<P: Fn(u32) -> bool>(&mut self, v: V, p: &P, fuel: &mut u32) -> Option<bool> {
         if v == HOLE || !self.has_fvar(v) {
             return Some(false);
         }
@@ -6442,6 +6445,22 @@ impl Worker {
         }
     }
 
+    /// A new term in the arena, its parts (`Ref::Main`) term ids; it lives
+    /// as long as the decoded blocks.
+    pub fn new_term(&mut self, e: susz::read::Expr<'_>) -> R<u32> {
+        let env = self.env;
+        let base = self.m;
+        push_expr(&mut self.blk, &mut self.blk_side, &mut self.blits, BLIT_BASE, base, base, &[], Some((&env.main, &env.side)), &e);
+        if std::mem::take(&mut self.blk.too_deep) {
+            return decline("a term has 65535 or more loose bound variables");
+        }
+        if self.blk.full {
+            self.arena_full = true;
+            return decline("the worker's block arena is full");
+        }
+        Ok(base + self.blk.len() as u32 - 1)
+    }
+
     /// `(row, hint)` if `v` is a constant application that delta can unfold.
     fn delta_info(&mut self, v: V) -> Option<(u32, Hint)> {
         let (row, llr, spine) = self.const_head(v)?;
@@ -7066,7 +7085,13 @@ impl Worker {
         Ok(matches!(self.val(s), Val::Sort(l) if self.lv.zeroish(l)))
     }
 
-    fn check_levels(&mut self, l: u32) -> R<()> {
+    /// Under a level substitution the term is another declaration's (a
+    /// container's constructor), its levels in that one's parameters and
+    /// checked there.
+    fn check_levels(&mut self, l: u32, ls: u32) -> R<()> {
+        if ls != 0 {
+            return Ok(());
+        }
         if let Some(&ok) = self.lp_ok.get(&l) {
             return if ok { Ok(()) } else { reject("undeclared universe parameter") };
         }
@@ -7106,7 +7131,7 @@ impl Worker {
             self.check_safety(row)?;
             let lvls = self.ll_get(t).to_vec();
             for l in lvls {
-                self.check_levels(l)?;
+                self.check_levels(l, ls)?;
             }
         }
         let ty = c.ty;
@@ -7901,7 +7926,7 @@ impl Worker {
             SORT => {
                 let l = self.ta(t);
                 if check {
-                    self.check_levels(l)?;
+                    self.check_levels(l, ls)?;
                 }
                 let l = self.lsub(l, ls);
                 let s = self.lv.succ(l);

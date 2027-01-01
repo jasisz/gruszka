@@ -18,13 +18,15 @@
 //! inductive type whose parameters Ds mention the block) by an auxiliary
 //! type with copies of the constructors of J's mutual group, checks the
 //! enlarged block, then turns the auxiliary types back into `J Ds` (their
-//! recursors become `I.rec_1`, `I.rec_2`, ...). Here the auxiliary types are
-//! never built: an auxiliary type *is* the triple (J, levels, Ds), its
-//! constructors are J's at those parameters, and every check runs on the
-//! enlarged block directly in that restored form.
+//! recursors become `I.rec_1`, `I.rec_2`, ...). Here an auxiliary type *is*
+//! the triple (J, levels, Ds) and its constructors are J's at those
+//! parameters. Their types are checked with the occurrences replaced, as
+//! Lean checks them (`r_term`); everything else runs on the enlarged block
+//! in the restored form.
 
 use super::env::*;
 use super::tc::*;
+use susz::read::{Expr, Ref};
 
 /// A type of the (enlarged) block.
 #[derive(Clone)]
@@ -88,42 +90,6 @@ pub enum Sx {
     V(V),
 }
 
-/// A constructor field as Lean's positivity check sees it: the nested
-/// occurrences replaced before anything is reduced. `T`: a term under an
-/// environment (`PEnv`) and a level substitution; `S`: a value that stands
-/// for syntax (an argument of an auxiliary type, which Lean puts in with
-/// `instantiate_pi_params`), read as the term it was made from.
-#[derive(Clone, Copy)]
-pub enum Cl {
-    T(u32, PEnv, u32),
-    S(V),
-}
-
-/// The environment of a `Cl::T`: a Gruszka environment of syntax (the
-/// constructor's parameters, the auxiliary type's arguments, its fields)
-/// under `ntop` entries this pass pushed itself (`pe` list from `top`):
-/// arguments put in by a beta or zeta step, and variables of opened binders.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PEnv {
-    base: u32,
-    top: u32,
-    ntop: u32,
-}
-
-/// What `lean_head` found: a Pi at the head (as syntax), or the value.
-enum Rh {
-    Pi(u32, PEnv, u32),
-    Val(V),
-}
-
-/// An entry pushed above the syntax: a closure put in by beta or zeta
-/// (Lean's replacement ran on it before the step), or a value.
-#[derive(Clone, Copy)]
-pub enum Ent {
-    Beta(Cl),
-    Val(V),
-}
-
 /// Milestone 28: what the walks of one inductive block found, so that a
 /// term shared many times in the block's types (MAIN is a DAG) is walked
 /// once per environment: occurrence tests by (term, environment, depth) and
@@ -140,23 +106,19 @@ pub struct IndMemo {
     on: bool,
     /// steps walked unmemoized; u32::MAX: memo disabled
     n: u32,
-    /// Lean's view of a nested block's fields: the entries pushed above
-    /// syntax (entry, the entry below), variables that are occurrences of
-    /// the enlarged block (an auxiliary type `Jaux As`, a binder abstracted
-    /// with an occurrence inside), the abstracted binders, the Gruszka
-    /// environments made for an environment, and which closures hold a
-    /// nested occurrence
-    pe: Vec<(Ent, u32)>,
+    /// the constructors with their nested occurrences replaced: terms (by
+    /// term, environment, levels, depth) and values made, and the variables
+    /// that stand for an auxiliary type
+    rterm: rustc_hash::FxHashMap<(u32, u32, u32, u32), u32>,
+    rval: rustc_hash::FxHashMap<V, V>,
     fvs: Vec<u32>,
-    abs: Vec<(u32, Cl)>,
-    genv: rustc_hash::FxHashMap<(u32, u32), u32>,
-    site: rustc_hash::FxHashMap<(u32, u32, u32, u32, u32), bool>,
 }
 impl IndMemo {
     /// Milestone 37: bytes held (room included)
     pub fn held_bytes(&self) -> usize {
         self.occ.capacity() * 14 + self.occv.capacity() * 6 + self.scan.capacity() * 17
             + self.eq.capacity() * (std::mem::size_of::<(SxEq, Sx, Sx)>() + 1)
+            + self.rterm.capacity() * 21 + self.rval.capacity() * 9
     }
 }
 /// release-da memoizes from the first step, so the gates (small blocks)
@@ -171,11 +133,9 @@ impl Default for IndMemo {
             eq: Default::default(),
             on: false,
             n: u32::MAX,
-            pe: Vec::new(),
+            rterm: Default::default(),
+            rval: Default::default(),
             fvs: Vec::new(),
-            abs: Vec::new(),
-            genv: Default::default(),
-            site: Default::default(),
         }
     }
 }
@@ -194,11 +154,9 @@ impl IndMemo {
         self.occv = Default::default();
         self.scan = Default::default();
         self.eq = Default::default();
-        self.pe = Vec::new();
+        self.rterm = Default::default();
+        self.rval = Default::default();
         self.fvs = Vec::new();
-        self.abs = Vec::new();
-        self.genv = Default::default();
-        self.site = Default::default();
     }
 }
 
@@ -589,7 +547,7 @@ impl Worker {
                         }
                     }
                     Head::FVar(i) => {
-                        // an auxiliary type or an abstracted binder holding one
+                        // an auxiliary type
                         if self.ind_memo.fvs.contains(&i) {
                             return Ok(true);
                         }
@@ -635,11 +593,23 @@ impl Worker {
     }
 
     /// `T pargs indices` with `T` a type of the enlarged block and no type
-    /// of the block in the indices. Returns the type's index. `aux`: an
-    /// auxiliary type may be the application `J Ds is` (else only the
-    /// block's own types, as in Lean's view where an auxiliary type is a
-    /// variable of its own).
+    /// of the block in the indices. Returns the type's index. An auxiliary
+    /// type is its variable (`marks`); with `aux`, for a type that was not
+    /// replaced, the application `J Ds is`.
     fn valid_ind_app_val(&mut self, ind: &Ind, v: V, aux: bool) -> R<Option<usize>> {
+        if let Val::Neu { head: head @ Head::FVar(_), spine } = self.val(v) {
+            let m = self.neu(head, EMPTY, &[])?;
+            let (Some(j), Some(args)) = (ind.marks.iter().position(|&x| x == m), self.app_args(spine)) else { return Ok(None) };
+            if args.len() != ind.types[j].nidx as usize {
+                return Ok(None);
+            }
+            for &a in args {
+                if self.occ_val(a, &ind.canon)? {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(j));
+        }
         let Some((row, llr, spine)) = self.const_head(v) else { return Ok(None) };
         let Some(args) = self.app_args(spine) else { return Ok(None) };
         'types: for j in 0..ind.types.len() {
@@ -708,624 +678,269 @@ impl Worker {
         Ok(true)
     }
 
+    /// Lean's check_positivity. Lean asks after every binder whether the
+    /// rest mentions the block; at the two ends is enough, and a memo entry
+    /// per binder and pair of binders was gigabytes at 5000 of them.
     fn positivity(&mut self, ind: &Ind, t: V) -> R<()> {
-        let t = self.whnf(t)?;
+        let mut t = self.whnf(t)?;
         if !self.occ_val(t, &ind.canon)? {
             return Ok(());
         }
-        if self.is_pi_val(t) {
+        while self.is_pi_val(t) {
             let d = self.bind_dom(t)?;
             if self.occ_val(d, &ind.canon)? {
                 return reject("non-positive occurrence of the inductive type in a constructor argument");
             }
             let x = self.fresh(d)?;
             let b = self.bind_body(t, x)?;
-            return self.positivity(ind, b);
+            t = self.whnf(b)?;
         }
-        if self.valid_ind_app_val(ind, t, true)?.is_some() {
+        if !self.occ_val(t, &ind.canon)? || self.valid_ind_app_val(ind, t, false)?.is_some() {
             return Ok(());
         }
         reject("invalid occurrence of the inductive type in a constructor argument")
     }
 
     /// Lean's `is_rec_argument`: the type's telescope ends in a valid
-    /// inductive application. Returns its index, the fresh variables and the
-    /// final application.
-    fn rec_argument(&mut self, ind: &Ind, ty: V) -> R<Option<(usize, Vec<V>, V)>> {
+    /// inductive application.
+    fn rec_argument(&mut self, ind: &Ind, ty: V) -> R<bool> {
         let mut t = self.whnf(ty)?;
-        let mut xs = Vec::new();
         while self.is_pi_val(t) {
             let d = self.bind_dom(t)?;
             let x = self.fresh(d)?;
-            xs.push(x);
             let b = self.bind_body(t, x)?;
             t = self.whnf(b)?;
         }
-        Ok(self.valid_ind_app_val(ind, t, true)?.map(|j| (j, xs, t)))
+        Ok(self.valid_ind_app_val(ind, t, false)?.is_some())
     }
 
-    // ---- Lean's view of a nested block's fields. elim_nested_inductive
-    // replaces every nested occurrence `J Ds is` in the syntax of the
-    // constructor types (the auxiliary constructors' with J's parameters
-    // put in by instantiate_pi_params) by `Jaux As is` before
-    // check_positivity and is_rec_argument whnf anything; an occurrence a
-    // reduction reveals (`(fun x => L x) T`, a definition unfolding to
-    // `L x`) stays `J Ds`, whose head is no type of the block: rejected.
-    // Here the replaced field is made as a value: `Jaux As` is a variable of
-    // its own (`marks`), the rest the field's syntax, the beta and zeta
-    // steps at its head taken on the syntax (an argument put in is no part
-    // of an occurrence's syntax), a binder with an occurrence inside an
-    // argument a variable standing for it (`abs`), opened when a reduction
-    // brings it to the head.
+    // ---- The constructors of a nested block as Lean types them.
+    // elim_nested_inductive replaces every nested occurrence `J Ds is` in
+    // the syntax of the constructor types (an auxiliary constructor's with
+    // the arguments Ds put in for J's parameters) by `Jaux As is`, and only
+    // then are they typed, reduced and tested for positivity. So are they
+    // here: `r_term` writes the replaced term into the worker's arena, for
+    // the ordinary checks, to be read under `r_env`. `Jaux As` is a variable
+    // (`marks`). A term without an occurrence stays the term it was.
 
-    fn pe_push(&mut self, e: PEnv, x: Ent) -> PEnv {
-        self.ind_memo.pe.push((x, e.top));
-        PEnv { base: e.base, top: self.ind_memo.pe.len() as u32 - 1, ntop: e.ntop + 1 }
-    }
-
-    /// Entry `i` of `e`: one pushed above the syntax, or (Err) a value of
-    /// the syntax below.
-    fn pe_get(&self, e: PEnv, i: u32) -> R<Result<Ent, V>> {
-        if i < e.ntop {
-            let mut k = e.top;
-            for _ in 0..i {
-                k = self.ind_memo.pe[k as usize].1;
-            }
-            Ok(Ok(self.ind_memo.pe[k as usize].0))
-        } else {
-            Ok(Err(self.env_get(e.base, i - e.ntop)?))
-        }
-    }
-
-    /// The Gruszka environment for `e`, its closures made plain values.
-    fn genv(&mut self, e: PEnv) -> R<u32> {
-        if e.ntop == 0 {
-            return Ok(e.base);
-        }
-        if let Some(&g) = self.ind_memo.genv.get(&(e.base, e.top)) {
-            return Ok(g);
-        }
-        self.tick()?;
-        let (x, below) = self.ind_memo.pe[e.top as usize];
-        let g0 = self.genv(PEnv { base: e.base, top: below, ntop: e.ntop - 1 })?;
-        let v = match x {
-            Ent::Val(v) => v,
-            Ent::Beta(c) => self.cl_plain(c)?,
-        };
-        let g = self.push_env(v, g0);
-        self.ind_memo.genv.insert((e.base, e.top), g);
-        Ok(g)
-    }
-
-    /// The closure as a value, nothing replaced (for a closure without a
-    /// nested occurrence, or where only the mention of the block counts).
-    fn cl_plain(&mut self, c: Cl) -> R<V> {
-        match c {
-            Cl::T(t, e, ls) => {
-                let g = self.genv(e)?;
-                self.thunk(t, g, ls)
-            }
-            Cl::S(v) => Ok(v),
-        }
-    }
-
-    /// The auxiliary type that `J ps...` (J at row `jrow`, levels `jllr`)
-    /// is: equal parameters as terms, as Lean looks the occurrence up.
+    /// The auxiliary type that `J ps` (J at row `jrow`, levels `jllr`) is,
+    /// the parameters compared as terms, as Lean looks an occurrence up.
+    /// None when they do not mention the block: no nested occurrence.
     fn aux_of(&mut self, ind: &Ind, jrow: u32, jllr: u32, ps: &[V]) -> R<Option<usize>> {
-        for j in 0..ind.types.len() {
-            let ti = &ind.types[j];
-            if !ti.aux || ti.row != jrow || ti.pargs.len() != ps.len() || self.ll_get(ti.llr) != self.ll_get(jllr) {
-                continue;
-            }
-            let pargs = ti.pargs.clone();
-            let mut same = true;
-            for i in 0..ps.len() {
-                if !self.sx_same(Sx::V(ps[i]), Sx::V(pargs[i]))? {
-                    same = false;
-                    break;
-                }
+        let mut nested = false;
+        for &p in ps {
+            nested = nested || self.occ_val(p, &ind.canon)?;
+        }
+        if !nested {
+            return Ok(None);
+        }
+        for (j, ti) in ind.types.iter().enumerate() {
+            let mut same = ti.aux && ti.row == jrow && ti.pargs.len() == ps.len() && self.ll_get(ti.llr) == self.ll_get(jllr);
+            for (&p, &q) in ps.iter().zip(&ti.pargs) {
+                same = same && self.sx_same(Sx::V(p), Sx::V(q))?;
             }
             if same {
                 return Ok(Some(j));
             }
         }
-        Ok(None)
+        decline("nested occurrence without its auxiliary type")
     }
 
-    /// The application of term `f`, a constant or a variable, to `args`
-    /// (under `e`, `depth` binders deep) is a nested occurrence: J an
-    /// inductive type declared before, its parameters mentioning the block
-    /// in the syntax (through the auxiliary types' arguments, not through
-    /// what a beta step put in). A parameter is what it stands for (`F A`
-    /// with `F := List` and `A := T` is `List T`), as in `scan_nested`; a
-    /// variable a beta or zeta step bound is no syntax, and no occurrence.
-    /// Returns the auxiliary type, how many of `args` are its parameters,
-    /// and the indices the variable's value holds.
-    fn site_t(&mut self, ind: &Ind, f: u32, args: &[u32], e: PEnv, ls: u32, depth: u32) -> R<Option<(usize, usize, Vec<V>)>> {
-        let (jrow, jllr, mut held) = match self.tk(f) {
-            CONST => (self.env.row(self.ta(f)), self.lsub_ll(f, ls), Vec::new()),
-            BVAR if self.ta(f) >= depth + e.ntop => {
-                let v = self.env_get(e.base, self.ta(f) - depth - e.ntop)?;
-                match self.val_app_head(v)? {
-                    Some(x) => x,
-                    None => return Ok(None),
-                }
+    /// The nested occurrence that `f args` is, `f` a constant or a parameter
+    /// (under `env`, `depth` binders deep): its auxiliary type, and how many
+    /// of `args` are parameters of J. A parameter is what it stands for (`F
+    /// A` with `F := List` and `A := T` is `List T`), as in `scan_nested`.
+    fn site_t(&mut self, ind: &Ind, f: u32, args: &[u32], env: u32, ls: u32, depth: u32) -> R<Option<(usize, usize)>> {
+        let head = match self.tk(f) {
+            CONST => Some((self.env.row(self.ta(f)), self.lsub_ll(f, ls), Vec::new())),
+            BVAR if self.ta(f) >= depth => {
+                let v = self.env_get(env, self.ta(f) - depth)?;
+                self.val_app_head(v)?
             }
-            _ => return Ok(None),
+            _ => None,
         };
+        let Some((jrow, jllr, mut ps)) = head else { return Ok(None) };
         let Some((jnp, _)) = self.foreign_ind(ind, jrow) else { return Ok(None) };
-        if held.len() + args.len() < jnp {
+        if ps.len() + args.len() < jnp {
             return Ok(None);
         }
-        let idx = held.split_off(held.len().min(jnp));
-        let k = jnp - held.len();
-        let mut nested = false;
-        for &a in &held {
-            nested = nested || self.occ_val(a, &ind.canon)?;
-        }
-        for &a in &args[..k] {
-            nested = nested || self.occ_term(a, e.base, depth + e.ntop, &ind.canon)?;
-        }
-        if !nested {
-            return Ok(None);
-        }
+        ps.truncate(jnp);
+        let k = jnp - ps.len();
         // the parameters read nothing bound below the occurrence (the scan
         // rejected that), so the binders stand for anything
-        let mut g = self.genv(e)?;
-        if depth > 0 {
-            let dummy = self.intern(Val::Sort(super::level::ZERO))?;
-            for _ in 0..depth {
-                g = self.push_env(dummy, g);
-            }
-        }
-        let mut ps = held;
+        let dummy = self.intern(Val::Sort(super::level::ZERO))?;
+        let e = (0..depth).fold(env, |e, _| self.push_env(dummy, e));
         for &a in &args[..k] {
-            ps.push(self.thunk(a, g, ls)?);
+            ps.push(self.thunk(a, e, ls)?);
         }
-        match self.aux_of(ind, jrow, jllr, &ps)? {
-            Some(j) => Ok(Some((j, k, idx))),
-            None => decline("nested occurrence without its auxiliary type"),
-        }
+        Ok(self.aux_of(ind, jrow, jllr, &ps)?.map(|j| (j, k)))
     }
 
-    /// `site_t` for a value standing for syntax: `J sp...`.
-    fn site_s(&mut self, ind: &Ind, r: u32, l: u32, sp: &[V]) -> R<Option<usize>> {
-        if ind.canon.contains(&self.canon_of_row(r)) {
-            return Ok(None);
+    /// Term `t` (under `env` and `ls`, `depth` binders deep) with its nested
+    /// occurrences replaced, to be read under `r_env(env)`.
+    fn r_term(&mut self, ind: &Ind, t: u32, env: u32, ls: u32, depth: u32) -> R<u32> {
+        if self.tk(t) == CONST || !self.occ_term(t, env, depth, &ind.canon)? {
+            return Ok(t);
         }
-        let CKind::Induct { nparams: jnp, .. } = &self.ci(r).kind else { return Ok(None) };
-        let jnp = *jnp as usize;
-        if sp.len() < jnp {
-            return Ok(None);
+        if let Some(&r) = self.ind_memo.rterm.get(&(t, env, ls, depth)) {
+            return Ok(r);
         }
-        let mut nested = false;
-        for &a in &sp[..jnp] {
-            if self.occ_val(a, &ind.canon)? {
-                nested = true;
-                break;
-            }
-        }
-        if !nested {
-            return Ok(None);
-        }
-        match self.aux_of(ind, r, l, &sp[..jnp])? {
-            Some(j) => Ok(Some(j)),
-            None => decline("nested occurrence without its auxiliary type"),
-        }
-    }
-
-    /// Does the closure (`depth` binders deep) hold a nested occurrence?
-    fn has_site(&mut self, ind: &Ind, c: Cl, depth: u32) -> R<bool> {
-        self.tick()?;
-        let key = match c {
-            Cl::T(t, e, ls) => {
-                if matches!(self.tk(t), SORT | CONST | NAT | STR | BYTES) {
-                    return Ok(false);
+        let k = self.tk(t);
+        let (a, b) = (self.ta(t), self.tb(t));
+        let r = match k {
+            // a parameter whose argument mentions the block
+            BVAR => {
+                let v = self.env_get(env, a - depth)?;
+                if self.r_val(ind, v)? == v {
+                    t
+                } else {
+                    let k = self.r_args(env)?.iter().position(|x| x.0 == a - depth).unwrap();
+                    self.new_term(Expr::BVar(depth as u64 + self.env_len(env) as u64 + k as u64))?
                 }
-                (t, e.base, e.top, ls, depth)
             }
-            Cl::S(v) => (v, u32::MAX - 1, 0, 0, 0),
+            APP => {
+                let mut args = Vec::new();
+                let mut f = t;
+                while self.tk(f) == APP {
+                    args.push(self.tb(f));
+                    f = self.ta(f);
+                }
+                args.reverse();
+                let site = self.site_t(ind, f, &args, env, ls, depth)?;
+                // the indices of an occurrence stay as they are (Lean's
+                // replacement does not enter what it replaced)
+                let (mut h, rest) = match site {
+                    Some((j, k)) if k > 0 => {
+                        let below = self.env_len(env) as usize + self.r_args(env)?.len();
+                        (self.new_term(Expr::BVar(depth as u64 + (below + j) as u64))?, k)
+                    }
+                    _ => (self.r_term(ind, f, env, ls, depth)?, 0),
+                };
+                let mut same = h == f;
+                for x in args[rest..].iter_mut().filter(|_| site.is_none()) {
+                    let y = self.r_term(ind, *x, env, ls, depth)?;
+                    same = same && y == *x;
+                    *x = y;
+                }
+                if same {
+                    t
+                } else {
+                    for &x in &args[rest..] {
+                        h = self.new_term(Expr::App(Ref::Main(h), Ref::Main(x)))?;
+                    }
+                    h
+                }
+            }
+            _ => {
+                let body = if k == LET { self.let_body(t) } else { b };
+                let x = self.r_term(ind, a, env, ls, depth)?;
+                let v = if k == LET { self.r_term(ind, b, env, ls, depth)? } else { b };
+                let y = if k == PROJ { b } else { self.r_term(ind, body, env, ls, depth + 1)? };
+                if (x, v, y) == (a, b, body) {
+                    t
+                } else {
+                    let (x, y) = (Ref::Main(x), Ref::Main(y));
+                    self.new_term(match k {
+                        LET => {
+                            let (n, _, nondep) = self.let_parts(t);
+                            Expr::Let(n, x, Ref::Main(v), y, nondep)
+                        }
+                        PROJ => Expr::Proj(self.proj_name(t), b as u64, x),
+                        k if is_lam(k) => Expr::Lam(k - LAM, 0, x, y),
+                        k => Expr::Pi(k - PI, 0, x, y),
+                    })?
+                }
+            }
         };
-        if let Some(&b) = self.ind_memo.site.get(&key) {
-            return Ok(b);
-        }
-        let b = self.has_site_go(ind, c, depth)?;
-        self.ind_memo.site.insert(key, b);
-        Ok(b)
+        self.ind_memo.rterm.insert((t, env, ls, depth), r);
+        Ok(r)
     }
 
-    fn has_site_go(&mut self, ind: &Ind, c: Cl, depth: u32) -> R<bool> {
-        match c {
-            Cl::S(v) => match self.val(v) {
-                Val::Thunk { term, env, ls } | Val::Clo { term, env, ls } => {
-                    self.has_site(ind, Cl::T(term, PEnv { base: env, top: NONE, ntop: 0 }, ls), 0)
-                }
-                Val::Neu { head, spine } => {
-                    let Some(sp) = self.app_args(spine) else { return Ok(false) };
-                    let sp = sp.to_vec();
-                    match head {
-                        Head::Const(r, l) => {
-                            if self.site_s(ind, r, l, &sp)?.is_some() {
-                                return Ok(true);
-                            }
-                        }
-                        Head::Stuck(x) => {
-                            if self.has_site(ind, Cl::S(x), 0)? {
-                                return Ok(true);
-                            }
-                        }
-                        Head::FVar(_) => {}
-                    }
-                    for a in sp {
-                        if self.has_site(ind, Cl::S(a), 0)? {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                _ => Ok(false),
-            },
-            Cl::T(t, e, ls) => match self.tk(t) {
-                APP => {
-                    let mut args = Vec::new();
-                    let mut f = t;
-                    while self.tk(f) == APP {
-                        args.push(self.tb(f));
-                        f = self.ta(f);
-                    }
-                    args.reverse();
-                    if self.site_t(ind, f, &args, e, ls, depth)?.is_some() || self.has_site(ind, Cl::T(f, e, ls), depth)? {
-                        return Ok(true);
-                    }
-                    for a in args {
-                        if self.has_site(ind, Cl::T(a, e, ls), depth)? {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                BVAR => {
-                    let i = self.ta(t);
-                    if i < depth {
-                        return Ok(false);
-                    }
-                    match self.pe_get(e, i - depth)? {
-                        Ok(Ent::Beta(c2)) => self.has_site(ind, c2, 0),
-                        Ok(Ent::Val(_)) => Ok(false),
-                        Err(v) => self.has_site(ind, Cl::S(v), 0),
-                    }
-                }
-                LET => {
-                    let b = self.let_body(t);
-                    Ok(self.has_site(ind, Cl::T(self.ta(t), e, ls), depth)?
-                        || self.has_site(ind, Cl::T(self.tb(t), e, ls), depth)?
-                        || self.has_site(ind, Cl::T(b, e, ls), depth + 1)?)
-                }
-                PROJ => self.has_site(ind, Cl::T(self.ta(t), e, ls), depth),
-                k if is_lam(k) || is_pi(k) => Ok(self.has_site(ind, Cl::T(self.ta(t), e, ls), depth)?
-                    || self.has_site(ind, Cl::T(self.tb(t), e, ls), depth + 1)?),
-                _ => Ok(false),
-            },
-        }
-    }
-
-    /// `Jaux As` (block type `j`) applied to `idx`.
-    fn mark_app(&mut self, ind: &Ind, j: usize, idx: &[V]) -> R<V> {
-        self.mk_app(ind.marks[j], idx)
-    }
-
-    /// The marked auxiliary type of variable `i`, if it is one.
-    fn mark_of(&self, ind: &Ind, i: u32) -> Option<usize> {
-        ind.marks.iter().position(|&m| m != NONE && matches!(self.val(m), Val::Neu { head: Head::FVar(k), .. } if k == i))
-    }
-
-    /// The abstracted binder variable `i` stands for, if it is one.
-    fn abs_of(&self, i: u32) -> Option<Cl> {
-        self.ind_memo.abs.iter().find(|&&(k, _)| k == i).map(|&(_, c)| c)
-    }
-
-    /// `Jaux As is` is a valid occurrence (Lean's is_valid_ind_app on an
-    /// auxiliary type): all indices given, none mentioning the block.
-    fn mark_ok(&mut self, ind: &Ind, j: usize, spine: u32) -> R<bool> {
-        let Some(args) = self.app_args(spine) else { return Ok(false) };
-        if args.len() != ind.types[j].nidx as usize {
-            return Ok(false);
-        }
-        for a in args.to_vec() {
-            if self.occ_val(a, &ind.canon)? {
-                return Ok(false);
+    /// The entries of `env` that are arguments put in for J's parameters
+    /// (the others are variables, or unread), with their indices.
+    fn r_args(&self, env: u32) -> R<Vec<(u32, V)>> {
+        let mut args = Vec::new();
+        for i in 0..self.env_len(env) {
+            let v = self.env_get(env, i)?;
+            if v != HOLE && self.as_fvar(v).is_none() {
+                args.push((i, v));
             }
         }
-        Ok(true)
+        Ok(args)
     }
 
-    /// A closure argument as its replaced value. Lean reduces the head of
-    /// the field, never an argument: an occurrence the steps taken here drop
-    /// (`p (let x := List T; Nat)`) is still in Lean's, so the argument then
-    /// stays the closure.
-    fn r_arg(&mut self, ind: &Ind, a: Ent) -> R<V> {
-        match a {
-            Ent::Val(v) => Ok(v),
-            Ent::Beta(c) => {
-                if self.has_site(ind, c, 0)? {
-                    match self.lean_head(ind, c, Vec::new(), false)? {
-                        Rh::Val(v) if self.occ_val(v, &ind.canon)? => return Ok(v),
-                        Rh::Val(_) => {}
-                        Rh::Pi(..) => unreachable!(),
-                    }
-                }
-                self.cl_plain(c)
-            }
+    /// The environment a term replaced under `env` is read in: the entries
+    /// as they are (a field a variable of the replaced type), outside them
+    /// the arguments replaced (those `r_term` met), then the marks.
+    fn r_env(&mut self, ind: &Ind, env: u32) -> R<u32> {
+        let made = |w: &Self, v: V| w.ind_memo.rval.get(&v).copied().unwrap_or(v);
+        let dummy = self.intern(Val::Sort(super::level::ZERO))?;
+        let mut e = EMPTY;
+        for &m in ind.marks.iter().rev() {
+            e = self.push_env(if m == NONE { dummy } else { m }, e);
         }
-    }
-
-    /// `h` applied to the pending arguments (the last pushed first).
-    fn rh_apply(&mut self, ind: &Ind, h: V, pend: Vec<Ent>) -> R<Rh> {
-        if pend.is_empty() {
-            return Ok(Rh::Val(h));
+        for &(_, v) in self.r_args(env)?.iter().rev() {
+            e = self.push_env(made(self, v), e);
         }
-        let mut args = Vec::with_capacity(pend.len());
-        for &a in pend.iter().rev() {
-            args.push(self.r_arg(ind, a)?);
-        }
-        Ok(Rh::Val(self.mk_app(h, &args)?))
-    }
-
-    /// The replaced value of closure `c` applied to `pend` (the last pushed
-    /// applied first), beta and zeta steps at the head taken on the
-    /// syntax; with `stop_pi`, a Pi at the head is returned as syntax.
-    fn lean_head(&mut self, ind: &Ind, mut c: Cl, mut pend: Vec<Ent>, stop_pi: bool) -> R<Rh> {
-        loop {
-            self.tick()?;
-            match c {
-                Cl::S(v) => match self.val(v) {
-                    Val::Thunk { term, env, ls } | Val::Clo { term, env, ls } => {
-                        c = Cl::T(term, PEnv { base: env, top: NONE, ntop: 0 }, ls);
-                    }
-                    Val::Neu { head, spine } => {
-                        let Some(sp) = self.app_args(spine) else { return self.rh_apply(ind, v, pend) };
-                        let sp = sp.to_vec();
-                        if let Head::Const(r, l) = head {
-                            if let Some(j) = self.site_s(ind, r, l, &sp)? {
-                                let jnp = ind.types[j].pargs.len();
-                                let m = self.mark_app(ind, j, &sp[jnp..])?;
-                                return self.rh_apply(ind, m, pend);
-                            }
-                        }
-                        let mut any = false;
-                        if !matches!(head, Head::Stuck(_)) {
-                            for &a in &sp {
-                                if self.has_site(ind, Cl::S(a), 0)? {
-                                    any = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !any {
-                            return self.rh_apply(ind, v, pend);
-                        }
-                        let h = self.intern(Val::Neu { head, spine: EMPTY })?;
-                        for &a in sp.iter().rev() {
-                            pend.push(Ent::Beta(Cl::S(a)));
-                        }
-                        return self.rh_apply(ind, h, pend);
-                    }
-                    _ => return self.rh_apply(ind, v, pend),
-                },
-                Cl::T(t, e, ls) => match self.tk(t) {
-                    APP => {
-                        let mut args = Vec::new();
-                        let mut f = t;
-                        while self.tk(f) == APP {
-                            args.push(self.tb(f));
-                            f = self.ta(f);
-                        }
-                        args.reverse();
-                        if let Some((j, k, mut idx)) = self.site_t(ind, f, &args, e, ls, 0)? {
-                            // the indices as they are (Lean's replacement
-                            // does not enter the occurrence it replaced)
-                            let g = self.genv(e)?;
-                            for &a in &args[k..] {
-                                idx.push(self.thunk(a, g, ls)?);
-                            }
-                            let m = self.mark_app(ind, j, &idx)?;
-                            return self.rh_apply(ind, m, pend);
-                        }
-                        for &a in args.iter().rev() {
-                            pend.push(Ent::Beta(Cl::T(a, e, ls)));
-                        }
-                        c = Cl::T(f, e, ls);
-                    }
-                    BVAR => match self.pe_get(e, self.ta(t))? {
-                        Ok(Ent::Beta(c2)) => c = c2,
-                        Ok(Ent::Val(v)) => return self.rh_apply(ind, v, pend),
-                        Err(v) => c = Cl::S(v),
-                    },
-                    LET => {
-                        let b = self.let_body(t);
-                        let e2 = self.pe_push(e, Ent::Beta(Cl::T(self.tb(t), e, ls)));
-                        c = Cl::T(b, e2, ls);
-                    }
-                    k if is_lam(k) && !pend.is_empty() => {
-                        let a = pend.pop().unwrap();
-                        let e2 = self.pe_push(e, a);
-                        c = Cl::T(self.tb(t), e2, ls);
-                    }
-                    k if is_pi(k) && !pend.is_empty() => {
-                        return reject("invalid occurrence of the inductive type in a constructor argument");
-                    }
-                    k if is_pi(k) && stop_pi => return Ok(Rh::Pi(t, e, ls)),
-                    k if is_lam(k) || is_pi(k) => {
-                        let v = if self.has_site(ind, c, 0)? {
-                            let dummy = self.intern(Val::Sort(super::level::ZERO))?;
-                            let y = self.fresh(dummy)?;
-                            let Val::Neu { head: Head::FVar(i), .. } = self.val(y) else { unreachable!() };
-                            self.ind_memo.abs.push((i, c));
-                            self.ind_memo.fvs.push(i);
-                            y
-                        } else {
-                            self.cl_plain(c)?
-                        };
-                        return self.rh_apply(ind, v, pend);
-                    }
-                    PROJ => {
-                        let s = match self.lean_head(ind, Cl::T(self.ta(t), e, ls), Vec::new(), false)? {
-                            Rh::Val(s) => s,
-                            Rh::Pi(..) => unreachable!(),
-                        };
-                        let p = self.proj_val(s, self.tb(t), self.proj_name(t))?;
-                        return self.rh_apply(ind, p, pend);
-                    }
-                    _ => {
-                        let v = self.cl_plain(c)?;
-                        return self.rh_apply(ind, v, pend);
-                    }
-                },
-            }
-        }
-    }
-
-    /// Lean's check_positivity on the replaced field `c` applied to `pend`.
-    fn lean_pos(&mut self, ind: &Ind, c: Cl, pend: Vec<Ent>) -> R<()> {
-        if pend.is_empty() {
-            let v = self.cl_plain(c)?;
-            if !self.occ_val(v, &ind.canon)? {
-                return Ok(());
-            }
-        }
-        match self.lean_head(ind, c, pend, true)? {
-            Rh::Pi(t, e, ls) => {
-                let dv = self.cl_plain(Cl::T(self.ta(t), e, ls))?;
-                if self.occ_val(dv, &ind.canon)? {
-                    return reject("non-positive occurrence of the inductive type in a constructor argument");
-                }
-                let x = self.fresh(dv)?;
-                let e2 = self.pe_push(e, Ent::Val(x));
-                self.lean_pos(ind, Cl::T(self.tb(t), e2, ls), Vec::new())
-            }
-            Rh::Val(v) => self.value_pos(ind, v),
-        }
-    }
-
-    /// check_positivity on a replaced value.
-    fn value_pos(&mut self, ind: &Ind, v: V) -> R<()> {
-        let t = self.whnf(v)?;
-        if !self.occ_val(t, &ind.canon)? {
-            return Ok(());
-        }
-        if self.is_pi_val(t) {
-            let d = self.bind_dom(t)?;
-            if self.occ_val(d, &ind.canon)? {
-                return reject("non-positive occurrence of the inductive type in a constructor argument");
-            }
-            let x = self.fresh(d)?;
-            let b = self.bind_body(t, x)?;
-            return self.value_pos(ind, b);
-        }
-        if let Val::Neu { head: Head::FVar(i), spine } = self.val(t) {
-            if let Some(c) = self.abs_of(i) {
-                if let Some(pend) = self.abs_pend(c, spine)? {
-                    return self.lean_pos(ind, c, pend);
-                }
-            } else if let Some(j) = self.mark_of(ind, i) {
-                if self.mark_ok(ind, j, spine)? {
-                    return Ok(());
-                }
-            }
-        } else if self.valid_ind_app_val(ind, t, false)?.is_some() {
-            return Ok(());
-        }
-        if self.waits_for_abs(t)? {
-            return decline("a nested occurrence under a lambda that a reduction applies");
-        }
-        reject("invalid occurrence of the inductive type in a constructor argument")
-    }
-
-    /// Is `t`, which is stuck, waiting for an abstracted binder (through
-    /// recursors waiting on recursors)? Lean has the lambda there and goes
-    /// on. Rule K compares types instead: any abstracted binder counts.
-    fn waits_for_abs(&mut self, mut t: V) -> R<bool> {
-        if self.ind_memo.abs.is_empty() {
-            return Ok(false);
-        }
-        loop {
-            self.tick()?;
-            let Val::Neu { head, spine } = self.val(t) else { return Ok(false) };
-            let major = match head {
-                Head::FVar(i) => return Ok(self.abs_of(i).is_some()),
-                Head::Stuck(x) => Some(x),
-                Head::Const(r, _) => {
-                    let i = match self.ci(r).kind {
-                        CKind::Rec { k: true, .. } => {
-                            let abs: Vec<u32> = self.ind_memo.abs.iter().map(|&(i, _)| i).collect();
-                            return Ok(self.mentions_fvr(t, &|i| abs.contains(&i), &mut (1 << 16)) != Some(false));
-                        }
-                        CKind::Rec { nparams, nindices, nmotives, nminors, .. } => nparams + nmotives + nminors + nindices,
-                        CKind::Quot { kind: 2 } => 5,
-                        _ => return Ok(false),
-                    };
-                    self.spine(spine).get(i as usize).copied()
-                }
+        for i in (0..self.env_len(env)).rev() {
+            let v = self.env_get(env, i)?;
+            let v = if v == HOLE {
+                dummy
+            } else if self.as_fvar(v).is_some() {
+                made(self, v)
+            } else {
+                v
             };
-            let Some(x) = major else { return Ok(false) };
-            t = self.whnf(x)?;
+            e = self.push_env(v, e);
         }
+        Ok(e)
     }
 
-    /// An abstracted binder brought to the head applied to `spine`: the
-    /// arguments to apply it to, None when it is not a function applied
-    /// or a type alone.
-    fn abs_pend(&mut self, c: Cl, spine: u32) -> R<Option<Vec<Ent>>> {
-        let Some(args) = self.app_args(spine) else { return Ok(None) };
-        let pi = match c {
-            Cl::T(t, ..) => is_pi(self.tk(t)),
-            Cl::S(_) => false,
+    /// An argument `v` with its nested occurrences replaced, and typed so:
+    /// Lean has it in the text of the constructor that reads it.
+    fn r_val(&mut self, ind: &Ind, v: V) -> R<V> {
+        if let Some(&r) = self.ind_memo.rval.get(&v) {
+            return Ok(r);
+        }
+        if ind.marks.is_empty() || !self.occ_val(v, &ind.canon)? {
+            return Ok(v);
+        }
+        let r = match self.val(v) {
+            Val::Thunk { term, env, ls } | Val::Clo { term, env, ls } | Val::CloI { term, env, ls } => {
+                let t = self.r_term(ind, term, env, ls, 0)?;
+                if t == term {
+                    v
+                } else {
+                    let e = self.r_env(ind, env)?;
+                    self.infer(t, e, ls, true)?;
+                    self.thunk(t, e, ls)?
+                }
+            }
+            Val::Neu { spine: EMPTY, .. } => v,
+            _ => return decline("a nested occurrence in a value that is no term"),
         };
-        if args.is_empty() != pi {
-            return Ok(None);
-        }
-        Ok(Some(args.iter().rev().map(|&a| Ent::Val(a)).collect()))
+        self.ind_memo.rval.insert(v, r);
+        Ok(r)
     }
 
-    /// Lean's is_rec_argument on the replaced field `c` applied to `pend`.
-    fn lean_rec(&mut self, ind: &Ind, c: Cl, pend: Vec<Ent>) -> R<bool> {
-        match self.lean_head(ind, c, pend, true)? {
-            Rh::Pi(t, e, ls) => {
-                let dv = self.cl_plain(Cl::T(self.ta(t), e, ls))?;
-                let x = self.fresh(dv)?;
-                let e2 = self.pe_push(e, Ent::Val(x));
-                self.lean_rec(ind, Cl::T(self.tb(t), e2, ls), Vec::new())
-            }
-            Rh::Val(v) => {
-                let mut t = self.whnf(v)?;
-                while self.is_pi_val(t) {
-                    let d = self.bind_dom(t)?;
-                    let x = self.fresh(d)?;
-                    let b = self.bind_body(t, x)?;
-                    t = self.whnf(b)?;
-                }
-                if let Val::Neu { head: Head::FVar(i), spine } = self.val(t) {
-                    if let Some(c) = self.abs_of(i) {
-                        if let Some(pend) = self.abs_pend(c, spine)? {
-                            return self.lean_rec(ind, c, pend);
-                        }
-                    } else if let Some(j) = self.mark_of(ind, i) {
-                        return self.mark_ok(ind, j, spine);
-                    }
-                    return Ok(false);
-                }
-                Ok(self.valid_ind_app_val(ind, t, false)?.is_some())
-            }
-        }
-    }
-
-    /// Lean's is_rec_argument on a field's domain `dom` (under `e`, `ls`).
-    fn is_rec_field(&mut self, ind: &Ind, dom: u32, e: u32, ls: u32) -> R<bool> {
+    /// `t` under `env` as the checks of the enlarged block read it: with
+    /// the nested occurrences replaced.
+    fn replaced(&mut self, ind: &Ind, t: u32, env: u32, ls: u32) -> R<(u32, u32)> {
         if ind.marks.is_empty() {
-            let stated = self.thunk(dom, e, ls)?;
-            return Ok(self.rec_argument(ind, stated)?.is_some());
+            return Ok((t, env));
         }
-        self.lean_rec(ind, Cl::T(dom, PEnv { base: e, top: NONE, ntop: 0 }, ls), Vec::new())
+        Ok((self.r_term(ind, t, env, ls, 0)?, self.r_env(ind, env)?))
+    }
+
+    /// A variable for a constructor's field: of type `ty`, and `rty` where
+    /// the nested occurrences are replaced.
+    fn field_var(&mut self, ind: &Ind, ty: V, rty: V) -> R<V> {
+        let x = self.fresh(ty)?;
+        if !ind.marks.is_empty() && rty != ty {
+            let y = self.fresh(rty)?;
+            self.ind_memo.rval.insert(x, y);
+        }
+        Ok(x)
     }
 
     /// Level substitution for a row of block type `j` (its own type or a
@@ -2023,7 +1638,8 @@ impl Worker {
                         }
                         e = self.push_env(ind.types[ti].pargs[i as usize], e);
                     } else {
-                        let s = self.infer(dom, e, ls, !aux)?;
+                        let (rd, re) = self.replaced(&ind, dom, e, ls)?;
+                        let s = self.infer(rd, re, ls, true)?;
                         let sl = self.sort_of(s, "constructor field")?;
                         // with the flags a field may be bigger only in an
                         // impredicative type (lean4#16595); without them, in
@@ -2039,14 +1655,11 @@ impl Worker {
                                 env.name_str(cname)
                             ));
                         }
+                        let rv = self.thunk(rd, re, ls)?;
                         if !unsafe_ {
-                            if ind.marks.is_empty() {
-                                self.positivity(&ind, dv)?;
-                            } else {
-                                self.lean_pos(&ind, Cl::T(dom, PEnv { base: e, top: NONE, ntop: 0 }, ls), Vec::new())?;
-                            }
+                            self.positivity(&ind, rv)?;
                         }
-                        let x = self.fresh(dv)?;
+                        let x = self.field_var(&ind, dv, rv)?;
                         e = self.push_env(x, e);
                     }
                     t = self.tb(t);
@@ -2075,6 +1688,10 @@ impl Worker {
                     if i - np != nfields {
                         return reject(format!("wrong number of fields for constructor {}", env.name_str(cname)));
                     }
+                }
+                if naux > 0 {
+                    let (rt, re) = self.replaced(&ind, t, e, ls)?;
+                    self.infer(rt, re, ls, true)?;
                 }
             }
         }
@@ -2504,8 +2121,17 @@ impl Worker {
             // the variable's type is the consumed domain; Lean's
             // is_rec_argument looks at the domain as stated
             let dv = self.sx_value(want)?;
-            let x = self.fresh(dv)?;
-            if self.is_rec_field(ind, self.ta(ct), ce, ls)? {
+            let rv = match want {
+                Sx::T(t, e, ls) => {
+                    let (t, e) = self.replaced(ind, t, e, ls)?;
+                    self.thunk(t, e, ls)?
+                }
+                Sx::V(v) => self.r_val(ind, v)?,
+            };
+            let x = self.field_var(ind, dv, rv)?;
+            let (rd, re) = self.replaced(ind, self.ta(ct), ce, ls)?;
+            let stated = self.thunk(rd, re, ls)?;
+            if self.rec_argument(ind, stated)? {
                 recf.push(x);
             }
             fields.push(x);
